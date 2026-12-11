@@ -2,13 +2,14 @@ const std = @import("std");
 const g = @import("geometry.zig");
 const Engine = @import("engine.zig").Engine;
 const generate = @import("generate.zig");
+const ui = @import("ui.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-pub const version = "v0.3.0";
-pub const default_prompt_tokens: usize = 16384;
-pub const default_decode_tokens: usize = 512;
+pub const version = "v0.4.0";
+pub const default_prompt_tokens: usize = 32768;
+pub const default_decode_tokens: usize = 4096;
 pub const full_presets = [_]usize{ 16384, 32768, 65536, 131072 };
 
 pub const Preset = enum {
@@ -191,7 +192,7 @@ fn saveBenchmarkRow(io: Io, alloc: Allocator, row: []const u8) !void {
 
     const fresh = try std.fmt.allocPrint(
         alloc,
-        "# kestrel Benchmark Result\n\n" ++
+        "# Benchmarks\n\n" ++
             "| GPU | CPU | RAM | In-Memory | Prefill | Decode | L1 VRAM Hit | Version |\n" ++
             "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |\n" ++
             "{s}\n",
@@ -249,31 +250,26 @@ pub fn runTiers(io: Io, engine: *Engine, alloc: Allocator, prompt_tiers: []const
     const in_mem_slots = @min(total_experts, l1_slots + l2_slots);
     const in_mem_pct = 100.0 * @as(f64, @floatFromInt(in_mem_slots)) / @as(f64, @floatFromInt(total_experts));
 
+    var gen_b: [32]u8 = undefined;
     try out.print(
-        "\n=== kestrel {s} benchmark ===\n" ++
-            "GPU      : {s} ({d} GB VRAM)\n" ++
-            "CPU      : {s}\n" ++
-            "RAM      : {s} ({d:.1}% experts in VRAM+RAM: {d} L1 + {d} L2)\n" ++
-            "Config   : {s}, ctx={d}, decode={d} tok{s}\n\n",
+        "\n{s}Benchmark{s}  {s}·{s}  {s}{s}{s}  {s}·{s}  {s}{s}{s}  {s}·{s}  decode {s}{s}{s} tok{s}\n\n",
         .{
-            version,
-            gpu_name,
-            vram_gb,
-            cpu_name,
-            ram_spec,
-            in_mem_pct,
-            l1_slots,
-            l2_slots,
-            engine.kv_mode.name(),
-            engine.context,
-            gen_tokens,
-            if (prompt_tiers.len > 1) " (full suite: 16K / 32K / 64K / 128K)" else "",
+            ui.a(ui.bcyn), ui.a(ui.rst),
+            ui.a(ui.gry), ui.a(ui.rst), ui.a(ui.wht), cpu_name, ui.a(ui.rst),
+            ui.a(ui.gry), ui.a(ui.rst), ui.a(ui.wht), ram_spec, ui.a(ui.rst),
+            ui.a(ui.gry), ui.a(ui.rst), ui.a(ui.wht), ui.fmtNum(&gen_b, gen_tokens), ui.a(ui.rst),
+            if (prompt_tiers.len > 1) "  (16K / 32K / 64K / 128K)" else "",
         },
     );
     try out.flush();
 
     const sample_cfg = benchSampleConfig(engine);
     var saved_any = false;
+    var rows: std.ArrayList([]u8) = .empty;
+    defer {
+        for (rows.items) |r| alloc.free(r);
+        rows.deinit(alloc);
+    }
 
     for (prompt_tiers, 0..) |prompt_tokens, tier_idx| {
         if (prompt_tokens + gen_tokens > engine.context) {
@@ -291,9 +287,51 @@ pub fn runTiers(io: Io, engine: *Engine, alloc: Allocator, prompt_tiers: []const
         const input_main = try buildPromptTokens(alloc, engine, prompt_tokens);
         defer alloc.free(input_main);
 
-        try out.print("Running {d}-token prefill + {d}-token decode ({s})...\n", .{ prompt_tokens, gen_tokens, test_label });
+        var p_b: [32]u8 = undefined;
+        var d_b: [32]u8 = undefined;
+        try out.print("{s}▸{s} {s}{s}{s}  {s}({s} prefill + {s} decode){s}\n", .{
+            ui.a(ui.bcyn), ui.a(ui.rst), ui.a(ui.bld), test_label, ui.a(ui.rst),
+            ui.a(ui.gry), ui.fmtNum(&p_b, prompt_tokens), ui.fmtNum(&d_b, gen_tokens), ui.a(ui.rst),
+        });
         try out.flush();
-        const res = try generate.runEx(io, engine, alloc, input_main, gen_tokens, sample_cfg, null);
+        const BenchProg = struct {
+            io: Io,
+            engine: *Engine,
+            limit: usize,
+            count: usize = 0,
+            start_ts: Io.Timestamp,
+            base_hits: usize,
+            base_misses: usize,
+            fn onPiece(ctx: *anyopaque, piece: []const u8) anyerror!void {
+                if (piece.len == 0) return;
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.count += 1;
+                if (self.count == 1) self.start_ts = Io.Clock.awake.now(self.io);
+                if (self.count == 1 or (self.count & 15) == 0 or self.count == self.limit) {
+                    const dt = generate.seconds(self.io, self.start_ts);
+                    const st = self.engine.stats();
+                    const dh = st.hits - self.base_hits;
+                    const dm = st.misses - self.base_misses;
+                    const hr = if (dh + dm > 0) @as(f64, @floatFromInt(dh)) * 100.0 / @as(f64, @floatFromInt(dh + dm)) else 0.0;
+                    const tps = if (dt > 0) @as(f64, @floatFromInt(self.count)) / dt else 0.0;
+                    ui.updateDecode(self.count, self.limit, tps, hr, dt, false, false);
+                }
+            }
+        };
+        const st0 = engine.stats();
+        var bprog: BenchProg = .{
+            .io = io,
+            .engine = engine,
+            .limit = gen_tokens,
+            .start_ts = Io.Clock.awake.now(io),
+            .base_hits = st0.hits,
+            .base_misses = st0.misses,
+        };
+        const res = try generate.runEx(io, engine, alloc, input_main, gen_tokens, sample_cfg, .{
+            .ctx = &bprog,
+            .on_piece = BenchProg.onPiece,
+        });
+        ui.clearLine();
         defer res.deinit(alloc);
         if (engine.profile_detail) {
             engine.printDecodeProfile();
@@ -303,12 +341,14 @@ pub fn runTiers(io: Io, engine: *Engine, alloc: Allocator, prompt_tiers: []const
         const decode_tps = @as(f64, @floatFromInt(res.generated -| 1)) / res.decode_secs;
         const l1_hit_pct = 100.0 * res.cache_hit_rate;
 
+        const mtp_tag: []const u8 = if (engine.mtp != null) ", --mtp" else "";
         const row = try std.fmt.allocPrint(
             alloc,
-            "| {s} ({d} GB) | {s} | {s} | {d:.1}% | {d:.1} tok/s | {d:.1} tok/s | {d:.1}% | {s} ({s}, {s}) |",
-            .{ gpu_name, vram_gb, cpu_name, ram_spec, in_mem_pct, prefill_tps, decode_tps, l1_hit_pct, version, engine.kv_mode.name(), test_label },
+            "| {s} ({d} GB) | {s} | {s} | {d:.1}% | {d:.1} tok/s | {d:.1} tok/s | {d:.1}% | {s} ({s}, {s}{s}) |",
+            .{ gpu_name, vram_gb, cpu_name, ram_spec, in_mem_pct, prefill_tps, decode_tps, l1_hit_pct, version, engine.kv_mode.name(), test_label, mtp_tag },
         );
-        defer alloc.free(row);
+        errdefer alloc.free(row);
+        try rows.append(alloc, row);
 
         const saved = blk: {
             saveBenchmarkRow(io, alloc, row) catch break :blk false;
@@ -316,26 +356,68 @@ pub fn runTiers(io: Io, engine: *Engine, alloc: Allocator, prompt_tiers: []const
         };
         saved_any = saved_any or saved;
 
+        var hit_bar: [256]u8 = undefined;
+        const h_bar = ui.renderBar(&hit_bar, 12, l1_hit_pct / 100.0, if (l1_hit_pct >= 70.0) ui.bgrn else ui.bylw, "█", "░");
+        var pr_b: [32]u8 = undefined;
+        var gn_b: [32]u8 = undefined;
+        var al_buf: [32]u8 = undefined;
+        const al_str = if (res.spec_al > 0.0) (std.fmt.bufPrint(&al_buf, " · AL {d:.2}", .{res.spec_al}) catch "") else "";
         try out.print(
-            "\nResults ({s}):\n" ++
-                "  Prefill ({d} tok) : {d:.1} tok/s ({d:.2} s)\n" ++
-                "  Decode  ({d} tok) : {d:.1} tok/s ({d:.1}% L1 VRAM hit)\n\n" ++
-                "Markdown row:\n" ++
-                "  {s}\n\n",
-            .{ test_label, res.input_tokens, prefill_tps, res.prefill_secs, res.generated, decode_tps, l1_hit_pct, row },
+            "  {s}✓{s} {s}Prefill{s} ({s} tok)  {s}{d:.1} tok/s{s} {s}({d:.2}s){s}\n",
+            .{ ui.a(ui.bcyn), ui.a(ui.rst), ui.a(ui.gry), ui.a(ui.rst), ui.fmtNum(&pr_b, res.input_tokens), ui.a(ui.bcyn), prefill_tps, ui.a(ui.rst), ui.a(ui.gry), res.prefill_secs, ui.a(ui.rst) },
+        );
+        try out.print(
+            "  {s}✓{s} {s}Decode {s} ({s} tok)  {s}{d:.1} tok/s{s}{s}{s}{s}  {s}·{s} L1 {s} {d:.1}%\n\n",
+            .{ ui.a(ui.bgrn), ui.a(ui.rst), ui.a(ui.gry), ui.a(ui.rst), ui.fmtNum(&gn_b, res.generated), ui.a(ui.bgrn), decode_tps, ui.a(ui.rst), ui.a(ui.bmag), al_str, ui.a(ui.rst), ui.a(ui.gry), ui.a(ui.rst), h_bar, l1_hit_pct },
         );
         try out.flush();
     }
 
-    try out.print(
-        "Issue title:\n" ++
-            "  [Benchmark] {s} ({d} GB) + {s} + {s}\n\n",
-        .{ gpu_name, vram_gb, cpu_name, ram_spec },
-    );
+    if (rows.items.len == 0) return;
+
     if (saved_any) {
-        try out.writeAll("Saved to BENCHMARKS.md. Submit your result:\n  https://github.com/orphytype/kestrel/issues/new?template=benchmark.yml\n");
-    } else {
-        try out.writeAll("Submit your result:\n  https://github.com/orphytype/kestrel/issues/new?template=benchmark.yml\n");
+        try out.print("{s}✓{s} Saved to {s}BENCHMARKS.md{s}\n\n", .{
+            ui.a(ui.bgrn), ui.a(ui.rst), ui.a(ui.wht), ui.a(ui.rst),
+        });
     }
+
+    var ctx_b: [32]u8 = undefined;
+    var l1_b: [32]u8 = undefined;
+    var l2_b: [32]u8 = undefined;
+    const mtp_state: []const u8 = if (engine.mtp != null) "on" else "off";
+
+    try out.print("{s}Share your benchmark on GitHub{s}\n", .{ ui.a(ui.bcyn), ui.a(ui.rst) });
+    try out.print("  {s}1.{s} Open  {s}https://github.com/orphytype/kestrel/issues/new?template=benchmark.yml{s}\n", .{
+        ui.a(ui.gry), ui.a(ui.rst), ui.a(ui.wht), ui.a(ui.rst),
+    });
+    try out.print("  {s}2.{s} Copy {s}Issue Title{s} below {s}->{s} paste into {s}Title{s}\n", .{
+        ui.a(ui.gry), ui.a(ui.rst), ui.a(ui.wht), ui.a(ui.rst), ui.a(ui.gry), ui.a(ui.rst), ui.a(ui.wht), ui.a(ui.rst),
+    });
+    try out.print("  {s}3.{s} Copy {s}Issue Body{s} below  {s}->{s} paste into {s}Description{s}, then click {s}Create{s}\n\n", .{
+        ui.a(ui.gry), ui.a(ui.rst), ui.a(ui.wht), ui.a(ui.rst), ui.a(ui.gry), ui.a(ui.rst), ui.a(ui.wht), ui.a(ui.rst), ui.a(ui.wht), ui.a(ui.rst),
+    });
+
+    try out.print("{s}── Issue Title ───────────────────────────────────────────{s}\n", .{ ui.a(ui.cyn), ui.a(ui.rst) });
+    try out.print("[Benchmark] {s} ({d} GB) + {s} + {s}\n\n", .{ gpu_name, vram_gb, cpu_name, ram_spec });
+
+    try out.print("{s}── Issue Body ────────────────────────────────────────────{s}\n", .{ ui.a(ui.cyn), ui.a(ui.rst) });
+    try out.writeAll("### System\n");
+    try out.print("- **GPU:** {s} ({d} GB VRAM)\n", .{ gpu_name, vram_gb });
+    try out.print("- **CPU:** {s}\n", .{cpu_name});
+    try out.print("- **RAM:** {s} ({d:.1}% resident: {s} L1 + {s} L2)\n", .{
+        ram_spec, in_mem_pct, ui.fmtNum(&l1_b, l1_slots), ui.fmtNum(&l2_b, l2_slots),
+    });
+    try out.print("- **Config:** kestrel {s} (`{s}`, ctx `{s}`, MTP `{s}`)\n\n", .{
+        version, engine.kv_mode.name(), ui.fmtNum(&ctx_b, engine.context), mtp_state,
+    });
+    try out.writeAll(
+        "### Results\n" ++
+            "| GPU | CPU | RAM | In-Memory | Prefill | Decode | L1 VRAM Hit | Version |\n" ++
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |\n",
+    );
+    for (rows.items) |r| {
+        try out.print("{s}\n", .{r});
+    }
+    try out.print("{s}──────────────────────────────────────────────────────────{s}\n", .{ ui.a(ui.cyn), ui.a(ui.rst) });
     try out.flush();
 }

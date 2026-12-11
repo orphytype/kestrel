@@ -647,3 +647,241 @@ SG16 kernel void moe_gu_hybrid_xe2_q8_dp4a(
     }
 }
 #endif
+
+#ifndef KESTREL_GRF256_ONLY
+// Lean IQ3_S (+ Q8_0_XE2 shared) fused gate/up + Q8 activation quantizer for decode.
+// Grid: (n_routes * 16) WGs, local = 256 (16 subgroups of 16).
+SG16 kernel void moe_gu_hybrid_iq3s_q8_dp4a(
+    global const Expert* experts,
+    global const HybridRoutePkt* pkt,
+    global const ActQ8_32* xq,
+    global const uchar* grid,
+    global ActQ8_32* hq)
+{
+    const uint gid = get_group_id(0);
+    const uint route = gid >> 4;
+    if ((int)route >= pkt->n_gpu) return;
+    const uint blk = gid & 15u;
+    const uint row_base = blk * 32u;
+
+    __local ActQ8_32 x_slm[64];
+    __local float h_slm[32];
+    __local uint g3s_slm[512];
+    const int lid = (int)get_local_id(0);
+    if (lid < 64) x_slm[lid] = xq[lid];
+    const Expert e = experts[route];
+    if (e.gate.codec == 21u || e.up.codec == 21u) {
+        global const uint* gt = (global const uint*)(grid + OFF_IQ3S);
+        g3s_slm[lid] = gt[lid];
+        g3s_slm[lid + 256] = gt[lid + 256];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const uint sg = get_sub_group_id();
+    const uint lane = get_sub_group_local_id();
+    const uint r0 = row_base + sg;
+    const uint r1 = row_base + 16u + sg;
+    global const uchar* wg0 = (global const uchar*)e.gate.address + (ulong)r0 * e.gate.stride;
+    global const uchar* wu0 = (global const uchar*)e.up.address + (ulong)r0 * e.up.stride;
+    global const uchar* wg1 = (global const uchar*)e.gate.address + (ulong)r1 * e.gate.stride;
+    global const uchar* wu1 = (global const uchar*)e.up.address + (ulong)r1 * e.up.stride;
+
+    float g0, u0, g1, u1;
+    if (e.gate.codec == 21u && e.up.codec == 21u) {
+        g0 = dot_iq3s_slm(wg0, x_slm, g3s_slm, 8, (int)lane);
+        u0 = dot_iq3s_slm(wu0, x_slm, g3s_slm, 8, (int)lane);
+        g1 = dot_iq3s_slm(wg1, x_slm, g3s_slm, 8, (int)lane);
+        u1 = dot_iq3s_slm(wu1, x_slm, g3s_slm, 8, (int)lane);
+    } else {
+        g0 = dot_q8xe2_slm(wg0, x_slm, 2048, (int)lane);
+        u0 = dot_q8xe2_slm(wu0, x_slm, 2048, (int)lane);
+        g1 = dot_q8xe2_slm(wg1, x_slm, 2048, (int)lane);
+        u1 = dot_q8xe2_slm(wu1, x_slm, 2048, (int)lane);
+    }
+
+    if (lane == 0) {
+        h_slm[sg] = g0 * u0 / (1.0f + exp(-g0));
+        h_slm[sg + 16u] = g1 * u1 / (1.0f + exp(-g1));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (sg == 0) {
+        const float v0 = h_slm[lane];
+        const float v1 = h_slm[lane + 16u];
+        const float amax = sub_group_reduce_max(fmax(fabs(v0), fabs(v1)));
+        const float d = amax * (1.0f / 127.0f);
+        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int q0 = clamp((int)rint(v0 * inv), -127, 127);
+        const int q1 = clamp((int)rint(v1 * inv), -127, 127);
+        const int qsum = sub_group_reduce_add(q0 + q1);
+        const int base = ((int)lane & 3) * 4;
+        const int a0 = intel_sub_group_shuffle(q0, base + 0);
+        const int a1 = intel_sub_group_shuffle(q0, base + 1);
+        const int a2 = intel_sub_group_shuffle(q0, base + 2);
+        const int a3 = intel_sub_group_shuffle(q0, base + 3);
+        const int b0 = intel_sub_group_shuffle(q1, base + 0);
+        const int b1 = intel_sub_group_shuffle(q1, base + 1);
+        const int b2 = intel_sub_group_shuffle(q1, base + 2);
+        const int b3 = intel_sub_group_shuffle(q1, base + 3);
+        global ActQ8_32* dst = hq + route * 16u + blk;
+        if (lane < 4u) {
+            dst->q[lane] = pack4_s8(a0, a1, a2, a3);
+            dst->q[lane + 4u] = pack4_s8(b0, b1, b2, b3);
+        }
+        if (lane == 0u) {
+            dst->d = d;
+            dst->s = d * (float)qsum;
+        }
+    }
+}
+
+SG16 kernel void moe_dn_hybrid_iq3s_dp4a(
+    global const Expert* experts,
+    global const HybridRoutePkt* pkt,
+    global const ActQ8_32* hq,
+    global const uchar* grid,
+    global float* partial)
+{
+    const uint j = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
+    const uint route = j >> 11;
+    if ((int)route >= pkt->n_gpu) return;
+
+    __local ActQ8_32 h_slm[16];
+    __local uint g3s_slm[512];
+    const int lid = (int)get_local_id(0);
+    const int lsz = (int)get_local_size(0);
+    if (lid < 16) h_slm[lid] = hq[route * 16u + (uint)lid];
+    const Expert e = experts[route];
+    if (e.down.codec == 21u) {
+        global const uint* gt = (global const uint*)(grid + OFF_IQ3S);
+        for (int i = lid; i < 512; i += lsz) g3s_slm[i] = gt[i];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const uint lane = get_sub_group_local_id();
+    global const uchar* w = (global const uchar*)e.down.address + (ulong)(j & 2047u) * e.down.stride;
+    const float y = (e.down.codec == 21u)
+        ? dot_iq3s_slm(w, h_slm, g3s_slm, 2, (int)lane)
+        : dot_q8xe2_slm(w, h_slm, 512, (int)lane);
+    if (lane == 0) partial[j] = y * e.scale;
+}
+
+// Lean IQ3_XXS (+ Q8_0_XE2 shared) fused gate/up + Q8 activation quantizer for decode.
+SG16 kernel void moe_gu_hybrid_iq3xxs_q8_dp4a(
+    global const Expert* experts,
+    global const HybridRoutePkt* pkt,
+    global const ActQ8_32* xq,
+    global const uchar* grid,
+    global ActQ8_32* hq)
+{
+    const uint gid = get_group_id(0);
+    const uint route = gid >> 4;
+    if ((int)route >= pkt->n_gpu) return;
+    const uint blk = gid & 15u;
+    const uint row_base = blk * 32u;
+
+    __local ActQ8_32 x_slm[64];
+    __local float h_slm[32];
+    __local uint g3x_slm[256];
+    __local uchar ks_slm[128];
+    const int lid = (int)get_local_id(0);
+    if (lid < 64) x_slm[lid] = xq[lid];
+    const Expert e = experts[route];
+    if (e.gate.codec == 18u || e.up.codec == 18u) {
+        global const uint* gt = (global const uint*)(grid + OFF_IQ3XXS);
+        g3x_slm[lid] = gt[lid];
+        if (lid < 128) ks_slm[lid] = (grid + OFF_KSIGNS)[lid];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const uint sg = get_sub_group_id();
+    const uint lane = get_sub_group_local_id();
+    const uint r0 = row_base + sg;
+    const uint r1 = row_base + 16u + sg;
+    global const uchar* wg0 = (global const uchar*)e.gate.address + (ulong)r0 * e.gate.stride;
+    global const uchar* wu0 = (global const uchar*)e.up.address + (ulong)r0 * e.up.stride;
+    global const uchar* wg1 = (global const uchar*)e.gate.address + (ulong)r1 * e.gate.stride;
+    global const uchar* wu1 = (global const uchar*)e.up.address + (ulong)r1 * e.up.stride;
+
+    float g0, u0, g1, u1;
+    if (e.gate.codec == 18u && e.up.codec == 18u) {
+        g0 = dot_iq3xxs_slm(wg0, x_slm, g3x_slm, ks_slm, 8, (int)lane);
+        u0 = dot_iq3xxs_slm(wu0, x_slm, g3x_slm, ks_slm, 8, (int)lane);
+        g1 = dot_iq3xxs_slm(wg1, x_slm, g3x_slm, ks_slm, 8, (int)lane);
+        u1 = dot_iq3xxs_slm(wu1, x_slm, g3x_slm, ks_slm, 8, (int)lane);
+    } else {
+        g0 = dot_q8xe2_slm(wg0, x_slm, 2048, (int)lane);
+        u0 = dot_q8xe2_slm(wu0, x_slm, 2048, (int)lane);
+        g1 = dot_q8xe2_slm(wg1, x_slm, 2048, (int)lane);
+        u1 = dot_q8xe2_slm(wu1, x_slm, 2048, (int)lane);
+    }
+
+    if (lane == 0) {
+        h_slm[sg] = g0 * u0 / (1.0f + exp(-g0));
+        h_slm[sg + 16u] = g1 * u1 / (1.0f + exp(-g1));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (sg == 0) {
+        const float v0 = h_slm[lane];
+        const float v1 = h_slm[lane + 16u];
+        const float amax = sub_group_reduce_max(fmax(fabs(v0), fabs(v1)));
+        const float d = amax * (1.0f / 127.0f);
+        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int q0 = clamp((int)rint(v0 * inv), -127, 127);
+        const int q1 = clamp((int)rint(v1 * inv), -127, 127);
+        const int qsum = sub_group_reduce_add(q0 + q1);
+        const int base = ((int)lane & 3) * 4;
+        const int a0 = intel_sub_group_shuffle(q0, base + 0);
+        const int a1 = intel_sub_group_shuffle(q0, base + 1);
+        const int a2 = intel_sub_group_shuffle(q0, base + 2);
+        const int a3 = intel_sub_group_shuffle(q0, base + 3);
+        const int b0 = intel_sub_group_shuffle(q1, base + 0);
+        const int b1 = intel_sub_group_shuffle(q1, base + 1);
+        const int b2 = intel_sub_group_shuffle(q1, base + 2);
+        const int b3 = intel_sub_group_shuffle(q1, base + 3);
+        global ActQ8_32* dst = hq + route * 16u + blk;
+        if (lane < 4u) {
+            dst->q[lane] = pack4_s8(a0, a1, a2, a3);
+            dst->q[lane + 4u] = pack4_s8(b0, b1, b2, b3);
+        }
+        if (lane == 0u) {
+            dst->d = d;
+            dst->s = d * (float)qsum;
+        }
+    }
+}
+
+SG16 kernel void moe_dn_hybrid_iq3xxs_dp4a(
+    global const Expert* experts,
+    global const HybridRoutePkt* pkt,
+    global const ActQ8_32* hq,
+    global const uchar* grid,
+    global float* partial)
+{
+    const uint j = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
+    const uint route = j >> 11;
+    if ((int)route >= pkt->n_gpu) return;
+
+    __local ActQ8_32 h_slm[16];
+    __local uint g3x_slm[256];
+    __local uchar ks_slm[128];
+    const int lid = (int)get_local_id(0);
+    const int lsz = (int)get_local_size(0);
+    if (lid < 16) h_slm[lid] = hq[route * 16u + (uint)lid];
+    const Expert e = experts[route];
+    if (e.down.codec == 18u) {
+        global const uint* gt = (global const uint*)(grid + OFF_IQ3XXS);
+        for (int i = lid; i < 256; i += lsz) g3x_slm[i] = gt[i];
+        for (int i = lid; i < 128; i += lsz) ks_slm[i] = (grid + OFF_KSIGNS)[i];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const uint lane = get_sub_group_local_id();
+    global const uchar* w = (global const uchar*)e.down.address + (ulong)(j & 2047u) * e.down.stride;
+    const float y = (e.down.codec == 18u)
+        ? dot_iq3xxs_slm(w, h_slm, g3x_slm, ks_slm, 2, (int)lane)
+        : dot_q8xe2_slm(w, h_slm, 512, (int)lane);
+    if (lane == 0) partial[j] = y * e.scale;
+}
+#endif

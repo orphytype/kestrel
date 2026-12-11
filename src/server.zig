@@ -4,33 +4,53 @@ const chat = @import("chat.zig");
 const generate = @import("generate.zig");
 const sp = @import("stream_parser.zig");
 const tok = @import("tokenizer.zig");
+const anthropic = @import("anthropic.zig");
+const ui = @import("ui.zig");
 const Io = std.Io;
 extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
 
-const default_model = "qwen4-35b-a3b-gsq-rco-iq3_xxs";
+pub const default_model = "Qwen4-35B-A3B-Ora-3.5bpw";
 var next_call_seq = std.atomic.Value(u64).init(1);
 const json_hdr = &.{
     std.http.Header{ .name = "content-type", .value = "application/json" },
     std.http.Header{ .name = "access-control-allow-origin", .value = "*" },
 };
 
-const EngineLock = struct {
+pub const EngineLock = struct {
     state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
-    fn tryLock(self: *EngineLock) bool {
+    pub fn tryLock(self: *EngineLock) bool {
         return self.state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null;
     }
 
-    fn lock(self: *EngineLock) void {
+    pub fn lock(self: *EngineLock) void {
         while (!self.tryLock()) {
             Sleep(2);
         }
     }
 
-    fn unlock(self: *EngineLock) void {
+    pub fn unlock(self: *EngineLock) void {
         self.state.store(0, .release);
     }
 };
+
+pub fn rememberAssistantByContent(engine: *Engine, content: []const u8, output_ids: []const u32, had_thinking: bool) void {
+    const trimmed = std.mem.trim(u8, content, " \r\n\t");
+    if (trimmed.len < 8 or output_ids.len == 0) return;
+    const h = std.hash.Wyhash.hash(0, trimmed);
+    var kbuf: [24]u8 = undefined;
+    const key = std.fmt.bufPrint(&kbuf, "txt:{x:0>16}", .{h}) catch return;
+    engine.rememberAssistantTurn(key, output_ids, had_thinking);
+}
+
+pub fn lookupAssistantByContent(engine: *const Engine, content: []const u8) ?@import("engine.zig").AsstCacheEntry {
+    const trimmed = std.mem.trim(u8, content, " \r\n\t");
+    if (trimmed.len < 8) return null;
+    const h = std.hash.Wyhash.hash(0, trimmed);
+    var kbuf: [24]u8 = undefined;
+    const key = std.fmt.bufPrint(&kbuf, "txt:{x:0>16}", .{h}) catch return null;
+    return engine.lookupAssistantTurn(key);
+}
 
 var engine_lock: EngineLock = .{};
 var active_conns = std.atomic.Value(u32).init(0);
@@ -48,9 +68,9 @@ fn connWorker(ctx: ConnCtx) void {
     defer ctx.stream.close(ctx.io);
     handle(ctx.io, ctx.alloc, ctx.engine, ctx.stream) catch |err| {
         switch (err) {
-            error.ClientDisconnected => std.debug.print("[serve] client stopped — aborted\n", .{}),
+            error.ClientDisconnected => ui.printAbort(),
             error.WriteFailed, error.HttpConnectionClosing, error.BrokenPipe, error.ConnectionResetByPeer, error.EndOfStream => {},
-            else => std.debug.print("kestrel connection: {s}\n", .{@errorName(err)}),
+            else => ui.printErr("connection: {s}", .{@errorName(err)}),
         }
     };
 }
@@ -59,10 +79,10 @@ pub fn serve(io: Io, alloc: std.mem.Allocator, engine: *Engine, port: u16) !void
     const addr = try Io.net.IpAddress.parse("127.0.0.1", port);
     var server = try addr.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
-    std.debug.print("kestrel agentic server listening at http://127.0.0.1:{d} (ctx {d}, 3-slot subagent KV pool)\n", .{ port, engine.context });
+    ui.printServerReady(port, engine.context);
     while (true) {
         const stream = server.accept(io) catch |err| {
-            std.debug.print("kestrel accept: {s}\n", .{@errorName(err)});
+            ui.printErr("accept: {s}", .{@errorName(err)});
             continue;
         };
         if (std.Thread.spawn(.{}, connWorker, .{ConnCtx{ .io = io, .alloc = alloc, .engine = engine, .stream = stream }})) |th| {
@@ -127,7 +147,7 @@ fn extractContent(a: std.mem.Allocator, engine: *Engine, val: std.json.Value, al
             }
             if (missing_mmproj) {
                 if (out.items.len > 0) try out.append(a, '\n');
-                try out.appendSlice(a, "[Note: An image was attached, pass --mmproj <mmproj-F16.gguf> to enable vision.]");
+                try out.appendSlice(a, "[Note: An image was attached, pass --mmproj <mmproj-Qwen4-35B-A3B-BF16.gguf> to enable vision.]");
             }
             break :blk .{ .text = try out.toOwnedSlice(a), .image_counts = try counts.toOwnedSlice(a) };
         },
@@ -172,6 +192,7 @@ const SseStreamer = struct {
     parser: sp.Parser = undefined,
     sent_role: bool = false,
     tok_count: usize = 0,
+    content_acc: std.ArrayList(u8) = .empty,
 
     fn initParser(self: *SseStreamer, start_in_think: bool, schemas: ?*const sp.ToolSchemaRegistry, call_prefix: []const u8) void {
         self.parser = sp.Parser.init(self.alloc, .{
@@ -215,6 +236,7 @@ const SseStreamer = struct {
     fn onContent(ctx: *anyopaque, text: []const u8) anyerror!void {
         const self: *SseStreamer = @ptrCast(@alignCast(ctx));
         if (text.len == 0) return;
+        try self.content_acc.appendSlice(self.alloc, text);
         const chunk = if (!self.sent_role) blk: {
             self.sent_role = true;
             break :blk try std.json.Stringify.valueAlloc(self.alloc, .{
@@ -309,18 +331,17 @@ const SseStreamer = struct {
         try self.parser.feed(piece);
         if (self.tok_count == 1) {
             self.start_ts = Io.Clock.awake.now(self.io);
-            std.debug.print("[decode] first token: {s} (think={} tool={})\n", .{ piece, self.parser.inThinking(), self.parser.inTool() });
-        } else if (self.tok_count % 64 == 0) {
+        }
+        if (self.tok_count == 1 or (self.tok_count & 7) == 0) {
             const dt = generate.seconds(self.io, self.start_ts);
             const st = self.engine.stats();
             const dh = st.hits - self.base_hits;
             const dm = st.misses - self.base_misses;
             const hr = if (dh + dm > 0) @as(f64, @floatFromInt(dh)) * 100.0 / @as(f64, @floatFromInt(dh + dm)) else 0.0;
             const tps = if (dt > 0) @as(f64, @floatFromInt(self.tok_count)) / dt else 0.0;
-            std.debug.print("[decode] {d} tok ({d:.1} tok/s) hits={d:.1}% think={} tool={} | {s}\n", .{
-                self.tok_count, tps, hr, self.parser.inThinking(), self.parser.inTool(), piece,
-            });
+            ui.updateDecode(self.tok_count, 0, tps, hr, dt, self.parser.inThinking(), self.parser.inTool());
             if (self.engine.profile_detail and self.tok_count % 256 == 0) {
+                ui.clearLine();
                 self.engine.printDecodeProfile();
             }
         }
@@ -335,7 +356,7 @@ const SseStreamer = struct {
     }
 };
 
-fn jsonFloat(obj: std.json.ObjectMap, key: []const u8) ?f32 {
+pub fn jsonFloat(obj: std.json.ObjectMap, key: []const u8) ?f32 {
     const val = obj.get(key) orelse return null;
     return switch (val) {
         .float => |f| @floatCast(f),
@@ -344,7 +365,7 @@ fn jsonFloat(obj: std.json.ObjectMap, key: []const u8) ?f32 {
     };
 }
 
-fn jsonUsize(obj: std.json.ObjectMap, key: []const u8) ?usize {
+pub fn jsonUsize(obj: std.json.ObjectMap, key: []const u8) ?usize {
     const val = obj.get(key) orelse return null;
     return switch (val) {
         .integer => |i| if (i >= 0) @intCast(i) else null,
@@ -353,7 +374,7 @@ fn jsonUsize(obj: std.json.ObjectMap, key: []const u8) ?usize {
     };
 }
 
-fn jsonBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
+pub fn jsonBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
     const val = obj.get(key) orelse return null;
     return if (val == .bool) val.bool else null;
 }
@@ -367,7 +388,7 @@ fn jsonCjkGuard(obj: std.json.ObjectMap, key: []const u8) ?tok.CjkGuard {
     };
 }
 
-fn shouldBanCjkForMessages(msgs: []const chat.Message) bool {
+pub fn shouldBanCjkForMessages(msgs: []const chat.Message) bool {
     for (msgs) |m| {
         if (std.mem.eql(u8, m.role, "user")) {
             if (tok.textRequestsCjk(m.content)) return false;
@@ -403,16 +424,23 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
         });
     }
     if (req.head.method == .GET and std.mem.eql(u8, target, "/health")) {
-        var hbuf: [160]u8 = undefined;
-        const hmsg = std.fmt.bufPrint(&hbuf, "{{\"status\":\"ok\",\"kv_mode\":\"{s}\",\"ctx\":{d}}}", .{
-            engine.kv_mode.name(), engine.context,
+        var hbuf: [256]u8 = undefined;
+        const hmsg = std.fmt.bufPrint(&hbuf, "{{\"status\":\"ok\",\"kv_mode\":\"{s}\",\"ctx\":{d},\"cached_tokens\":{d},\"pool_slots\":{d},\"pool_cap\":{d},\"mtp\":{}}}", .{
+            engine.kv_mode.name(), engine.context, engine.tokens.items.len, engine.poolUsedCount(), engine.ctx_pool.len, engine.mtp != null,
         }) catch "{\"status\":\"ok\"}";
         return req.respond(hmsg, .{ .extra_headers = json_hdr, .keep_alive = false });
     }
     if (req.head.method == .GET and (std.mem.eql(u8, target, "/v1/models") or std.mem.eql(u8, target, "/models"))) {
-        return req.respond("{\"object\":\"list\",\"data\":[{\"id\":\"" ++ default_model ++ "\",\"object\":\"model\",\"owned_by\":\"kestrel\"}]}", .{ .extra_headers = json_hdr, .keep_alive = false });
+        var mbuf: [320]u8 = undefined;
+        const mmsg = std.fmt.bufPrint(&mbuf, "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"owned_by\":\"kestrel\",\"context_length\":{d},\"max_model_len\":{d}}}]}}", .{
+            default_model, engine.context, engine.context,
+        }) catch "{\"object\":\"list\",\"data\":[]}";
+        return req.respond(mmsg, .{ .extra_headers = json_hdr, .keep_alive = false });
     }
-    if (req.head.method != .POST or (!std.mem.eql(u8, target, "/v1/chat/completions") and !std.mem.eql(u8, target, "/chat/completions"))) {
+    const is_openai_chat = (req.head.method == .POST and (std.mem.eql(u8, target, "/v1/chat/completions") or std.mem.eql(u8, target, "/chat/completions")));
+    const is_anthropic_msg = (req.head.method == .POST and (std.mem.eql(u8, target, "/v1/messages") or std.mem.eql(u8, target, "/messages")));
+    const is_anthropic_count = (req.head.method == .POST and (std.mem.eql(u8, target, "/v1/messages/count_tokens") or std.mem.eql(u8, target, "/messages/count_tokens")));
+    if (!is_openai_chat and !is_anthropic_msg and !is_anthropic_count) {
         return req.respond("{\"error\":{\"message\":\"Unknown endpoint\"}}", .{ .extra_headers = json_hdr, .keep_alive = false, .status = .not_found });
     }
 
@@ -431,6 +459,13 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
         return badRequest(&req, a, "Invalid JSON request body.");
     if (parsed_req.value != .object) return badRequest(&req, a, "Expected JSON object.");
     const root_obj = parsed_req.value.object;
+
+    if (is_anthropic_count) {
+        return anthropic.handleCountTokens(&req, a, engine, root_obj);
+    }
+    if (is_anthropic_msg) {
+        return anthropic.handleMessages(io, &req, &writer.interface, a, engine, root_obj, &engine_lock, &active_conns, &next_call_seq);
+    }
     const ctk_obj: ?std.json.ObjectMap = if (root_obj.get("chat_template_kwargs")) |ctk| (if (ctk == .object) ctk.object else null) else null;
 
     const req_model = if (root_obj.get("model")) |mv| (if (mv == .string) mv.string else default_model) else default_model;
@@ -452,8 +487,10 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
             } else if (std.mem.eql(u8, e, "low")) {
                 effort = "low";
             } else if (std.mem.eql(u8, e, "medium")) {
+                effort = "medium";
+            } else if (std.mem.eql(u8, e, "high")) {
                 effort = "high";
-            } else if (std.mem.eql(u8, e, "high") or std.mem.eql(u8, e, "xhigh") or std.mem.eql(u8, e, "max")) {
+            } else if (std.mem.eql(u8, e, "xhigh") or std.mem.eql(u8, e, "max")) {
                 effort = "xhigh";
             } else {
                 effort = "high";
@@ -486,7 +523,7 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
         });
         const sr = &(stream_resp.?);
         if (!engine_lock.tryLock()) {
-            std.debug.print("[serve] queued concurrent stream (active={d})\n", .{active_conns.load(.monotonic)});
+            ui.printQueued(active_conns.load(.monotonic));
             var waited_ms: u32 = 0;
             while (!engine_lock.tryLock()) {
                 if (waited_ms == 0 or waited_ms >= 2000) {
@@ -534,10 +571,17 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
         const owned_tcs = try tcs.toOwnedSlice(a);
         var exact_toks: ?[]const u32 = null;
         var exact_think: bool = true;
-        if (std.mem.eql(u8, role, "assistant") and owned_tcs.len > 0) {
-            if (engine.lookupAssistantTurn(owned_tcs[0].id)) |hit| {
-                exact_toks = hit.tokens;
-                exact_think = hit.had_thinking;
+        if (std.mem.eql(u8, role, "assistant")) {
+            if (owned_tcs.len > 0) {
+                if (engine.lookupAssistantTurn(owned_tcs[0].id)) |hit| {
+                    exact_toks = hit.tokens;
+                    exact_think = hit.had_thinking;
+                }
+            } else if (reasoning_c == null) {
+                if (lookupAssistantByContent(engine, ext.text)) |hit| {
+                    exact_toks = hit.tokens;
+                    exact_think = hit.had_thinking;
+                }
             }
         }
         try msgs.append(a, .{
@@ -607,13 +651,55 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
     if (engine.sampling.presence_penalty) |v| sample_cfg.presence_penalty = v;
     if (engine.sampling.think_budget > 0) sample_cfg.think_budget = engine.sampling.think_budget;
     if (engine.sampling.cjk_guard) |v| sample_cfg.cjk_guard = v;
+    if (jsonUsize(root_obj, "seed")) |v| sample_cfg.seed = @intCast(v);
+    var stop_list: std.ArrayList([]const u8) = .empty;
+    if (root_obj.get("stop")) |sv| {
+        if (sv == .string and sv.string.len > 0) {
+            try stop_list.append(a, sv.string);
+        } else if (sv == .array) {
+            for (sv.array.items) |it| {
+                if (it == .string and it.string.len > 0 and stop_list.items.len < 8) {
+                    try stop_list.append(a, it.string);
+                }
+            }
+        }
+    }
+    sample_cfg.stop_seqs = stop_list.items;
+
+    var tool_choice: chat.ToolChoice = .auto;
+    if (root_obj.get("tool_choice")) |tcv| {
+        if (tcv == .string) {
+            if (std.mem.eql(u8, tcv.string, "none")) {
+                tool_choice = .none;
+            } else if (std.mem.eql(u8, tcv.string, "required")) {
+                tool_choice = .required;
+            }
+        } else if (tcv == .object) {
+            if (tcv.object.get("function")) |fv| {
+                if (fv == .object) {
+                    if (fv.object.get("name")) |nv| if (nv == .string and nv.string.len > 0) {
+                        tool_choice = .{ .function = nv.string };
+                    };
+                }
+            }
+        }
+    }
+
+    var include_usage = true;
+    if (root_obj.get("stream_options")) |sov| {
+        if (sov == .object) {
+            if (jsonBool(sov.object, "include_usage")) |iu| include_usage = iu;
+        }
+    }
+
     if (sample_cfg.cjk_guard == .auto) {
         sample_cfg.ban_cjk = shouldBanCjkForMessages(msgs.items);
     }
 
-    const prompt = chat.promptWithOptions(a, &engine.tokenizer, msgs.items, tools_str, .{
+    const pr = chat.promptWithPrefix(a, &engine.tokenizer, msgs.items, tools_str, .{
         .effort = effort,
         .preserve_thinking = preserve_thinking,
+        .tool_choice = tool_choice,
     }) catch |err| {
         if (stream_resp) |*sr| {
             try sr.writer.print("data: {{\"error\":{{\"message\":\"{s}\"}}}}\n\ndata: [DONE]\n\n", .{@errorName(err)});
@@ -621,16 +707,20 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
         }
         return badRequest(&req, a, @errorName(err));
     };
+    const prompt = pr.tokens;
+    sample_cfg.prefix_end = pr.prefix_end;
 
     const client_max: usize = jsonUsize(root_obj, "max_completion_tokens") orelse jsonUsize(root_obj, "max_tokens") orelse 0;
     const default_max: usize = if (!thinking)
         8192
     else if (std.mem.eql(u8, effort, "xhigh"))
-        65536
+        131072
     else if (std.mem.eql(u8, effort, "low"))
-        16384
+        32768
+    else if (std.mem.eql(u8, effort, "medium"))
+        49152
     else
-        32768;
+        65536;
     const requested_max: usize = if (client_max > 0) client_max else default_max;
 
     if (prompt.len >= engine.context) {
@@ -642,7 +732,7 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
     }
     const max = @min(requested_max, engine.context - prompt.len);
 
-    const is_side_req = (prompt.len < 512 and tools_str == null and all_vis.items.len == 0 and engine.tokens.items.len >= 1024);
+    const is_side_req = (prompt.len < 2048 and tools_str == null and all_vis.items.len == 0 and engine.tokens.items.len >= 2048 and prompt.len * 3 < engine.tokens.items.len);
     var saved_side: ?Engine.SideState = null;
     if (is_side_req) {
         saved_side = try engine.saveSideState(a, prompt.len + @min(max, 512));
@@ -653,14 +743,7 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
     };
 
     const vis_hash: u64 = if (all_vis.items.len > 0) std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(all_vis.items)) else 0;
-    const cjk_ban_active = switch (sample_cfg.cjk_guard) {
-        .on => true,
-        .off => false,
-        .auto => sample_cfg.ban_cjk orelse false,
-    };
-    std.debug.print("[serve] req: {d} msgs, {d} tok, max={d}, temp={d:.2} (think={d:.2}), top_p={d:.2}, effort={s}, tools={}, cjk_guard={s}({s})\n", .{
-        msgs.items.len, prompt.len, max, sample_cfg.temperature, sample_cfg.think_temperature orelse sample_cfg.temperature, sample_cfg.top_p, effort, tools_str != null, sample_cfg.cjk_guard.name(), if (cjk_ban_active) "ban" else "allow",
-    });
+    ui.printRequest(.openai, msgs.items.len, prompt.len, pr.prefix_end, max, effort, tools_str != null, is_side_req);
     engine.in_side_req = is_side_req;
     engine.req_vision_hash = vis_hash;
     engine.vision_embeds = if (all_vis.items.len > 0) all_vis.items else null;
@@ -711,20 +794,25 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
         if (!is_side_req) {
             if (streamer.parser.first_tool_id) |ftid| {
                 engine.rememberAssistantTurn(ftid, result.output_ids, thinking);
+            } else {
+                rememberAssistantByContent(engine, streamer.content_acc.items, result.output_ids, thinking);
             }
         }
         const finish_reason: []const u8 = if (streamer.parser.emitted_tools > 0) "tool_calls" else result.reason;
-        if (engine.profile_detail) engine.printDecodeProfile();
-        std.debug.print("[serve] prompt {d} (reused {d}) in {d:.2}s | gen {d} in {d:.2}s ({d:.1} tok/s) | tools {d} | {s}\n", .{
+        if (engine.profile_detail) {
+            ui.clearLine();
+            engine.printDecodeProfile();
+        }
+        ui.printTurnDone(
             result.input_tokens,
             result.reused_tokens,
             result.prefill_secs,
             result.generated,
             result.decode_secs,
-            if (result.decode_secs > 0) @as(f64, @floatFromInt(result.generated)) / result.decode_secs else 0,
+            result.spec_al,
             streamer.parser.emitted_tools,
             finish_reason,
-        });
+        );
         const EmptyObj = struct {};
         const finish = try std.json.Stringify.valueAlloc(a, .{
             .id = id,
@@ -732,14 +820,26 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
             .created = created,
             .model = req_model,
             .choices = .{.{ .index = 0, .delta = EmptyObj{}, .finish_reason = finish_reason }},
-            .usage = .{
-                .prompt_tokens = result.input_tokens,
-                .completion_tokens = result.generated,
-                .total_tokens = result.input_tokens + result.generated,
-                .prompt_tokens_details = .{ .cached_tokens = result.reused_tokens },
-            },
         }, .{});
-        try response.writer.print("data: {s}\n\ndata: [DONE]\n\n", .{finish});
+        try response.writer.print("data: {s}\n\n", .{finish});
+        if (include_usage) {
+            const EmptyChoices = [_]u32{};
+            const usage_chunk = try std.json.Stringify.valueAlloc(a, .{
+                .id = id,
+                .object = "chat.completion.chunk",
+                .created = created,
+                .model = req_model,
+                .choices = EmptyChoices,
+                .usage = .{
+                    .prompt_tokens = result.input_tokens,
+                    .completion_tokens = result.generated,
+                    .total_tokens = result.input_tokens + result.generated,
+                    .prompt_tokens_details = .{ .cached_tokens = result.reused_tokens },
+                },
+            }, .{});
+            try response.writer.print("data: {s}\n\n", .{usage_chunk});
+        }
+        try response.writer.writeAll("data: [DONE]\n\n");
         return response.end();
     }
 
@@ -750,21 +850,25 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
     };
 
     const parsed_out = try sp.parseBatch(a, result.text, thinking, schema_ptr, call_prefix);
-    if (!is_side_req and parsed_out.tool_calls.len > 0) {
-        engine.rememberAssistantTurn(parsed_out.tool_calls[0].id, result.output_ids, thinking);
+    if (!is_side_req) {
+        if (parsed_out.tool_calls.len > 0) {
+            engine.rememberAssistantTurn(parsed_out.tool_calls[0].id, result.output_ids, thinking);
+        } else {
+            rememberAssistantByContent(engine, parsed_out.content, result.output_ids, thinking);
+        }
     }
     const finish_reason: []const u8 = if (parsed_out.tool_calls.len > 0) "tool_calls" else result.reason;
 
-    std.debug.print("[serve] prompt {d} (reused {d}) in {d:.2}s | gen {d} in {d:.2}s ({d:.1} tok/s) | tools {d} | {s}\n", .{
+    ui.printTurnDone(
         result.input_tokens,
         result.reused_tokens,
         result.prefill_secs,
         result.generated,
         result.decode_secs,
-        if (result.decode_secs > 0) @as(f64, @floatFromInt(result.generated)) / result.decode_secs else 0,
+        result.spec_al,
         parsed_out.tool_calls.len,
         finish_reason,
-    });
+    );
 
     const ToolCallOut = struct {
         id: []const u8,

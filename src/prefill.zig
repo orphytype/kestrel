@@ -1,4 +1,5 @@
 const std = @import("std");
+const ui = @import("ui.zig");
 const g = @import("geometry.zig");
 const gguf = @import("gguf.zig");
 const pack = @import("pack.zig");
@@ -1220,8 +1221,8 @@ pub fn forwardPrefillMacroWithScratch(self: *Engine, tokens: []const u32, want_l
         }
 
         const n_bursts = (n_miss + stage_batch - 1) / stage_batch;
-        const use_batch_moe = (batch_moe_ready and gu_codec == .q4_xe2 and dn_codec == .q4_xe2);
-        const batch_shared = (use_batch_moe and sh_gu_codec == .q4_xe2 and sh_dn_codec == .q4_xe2);
+        const use_batch_moe = (batch_moe_ready and gpu.Gpu.supportsBatchMoe(lay.codec[0], lay.codec[1], lay.codec[2]));
+        const batch_shared = (use_batch_moe and sh_gu_codec == gu_codec and sh_dn_codec == dn_codec);
 
         const BatchSpan = struct { task_off: usize, n_tiles: usize };
         var res_spans: [8]BatchSpan = undefined;
@@ -1334,7 +1335,7 @@ pub fn forwardPrefillMacroWithScratch(self: *Engine, tokens: []const u32, want_l
         if (do_batch_moe) {
             for (res_spans[0..n_res_spans]) |sp| {
                 const tdev = macro_tasks_dev.? + sp.task_off * @sizeOf(gpu.MoeTileTask);
-                try self.device.moeBatchQ4Xe2(b.moe_desc, b.macro_act, b.moe_tok_ids, b.moe_tok_w, tdev, sp.n_tiles, macro_hq_dev.?, b.macro_update);
+                try self.device.moeBatch(b.moe_desc, b.macro_act, b.moe_tok_ids, b.moe_tok_w, tdev, sp.n_tiles, macro_hq_dev.?, b.macro_update, lay.codec[0], lay.codec[1], dn_codec);
             }
         } else {
             for (res_list[0..n_res]) |eu16| {
@@ -1376,7 +1377,7 @@ pub fn forwardPrefillMacroWithScratch(self: *Engine, tokens: []const u32, want_l
             if (do_batch_moe) {
                 for (burst_spans[bi][0..n_burst_spans[bi]]) |sp| {
                     const tdev = macro_tasks_dev.? + sp.task_off * @sizeOf(gpu.MoeTileTask);
-                    try self.device.moeBatchQ4Xe2(b.moe_desc, b.macro_act, b.moe_tok_ids, b.moe_tok_w, tdev, sp.n_tiles, macro_hq_dev.?, b.macro_update);
+                    try self.device.moeBatch(b.moe_desc, b.macro_act, b.moe_tok_ids, b.moe_tok_w, tdev, sp.n_tiles, macro_hq_dev.?, b.macro_update, lay.codec[0], lay.codec[1], dn_codec);
                 }
             } else {
                 const start_c = bi * stage_batch;
@@ -1489,17 +1490,29 @@ pub fn forwardPrefillMacroWithScratch(self: *Engine, tokens: []const u32, want_l
         }
         sum_c_ns += Io.Clock.awake.now(self.io).nanoseconds - tc0.nanoseconds;
 
-        if ((l + 1) % 10 == 0 or l + 1 == g.layers) {
-            const dt_s = @as(f64, @floatFromInt(Io.Clock.awake.now(self.io).nanoseconds - t_macro0.nanoseconds)) / 1e9;
-            const eff_tok = @as(f64, @floatFromInt(m)) * @as(f64, @floatFromInt(l + 1)) / @as(f64, @floatFromInt(g.layers));
-            std.debug.print("[macro-prefill] layer {d}/{d} ({d:.1}s | ~{d:.0} tok/s) [A={d:.1}s (gdn={d:.1} qsa={d:.1}) B={d:.1}s C={d:.1}s]\n", .{
-                l + 1, g.layers, dt_s, if (dt_s > 0) eff_tok / dt_s else 0,
-                @as(f64, @floatFromInt(sum_a_ns)) / 1e9,
-                @as(f64, @floatFromInt(sum_gdn_ns)) / 1e9,
-                @as(f64, @floatFromInt(sum_qsa_ns)) / 1e9,
-                @as(f64, @floatFromInt(sum_b_ns)) / 1e9,
-                @as(f64, @floatFromInt(sum_c_ns)) / 1e9,
-            });
+        if (self.profile_detail) {
+            if ((l + 1) % 10 == 0 or l + 1 == g.layers) {
+                ui.clearLine();
+                const dt_s = @as(f64, @floatFromInt(Io.Clock.awake.now(self.io).nanoseconds - t_macro0.nanoseconds)) / 1e9;
+                const eff_tok = @as(f64, @floatFromInt(m)) * @as(f64, @floatFromInt(l + 1)) / @as(f64, @floatFromInt(g.layers));
+                std.debug.print("[macro-prefill] layer {d}/{d} ({d:.1}s | ~{d:.0} tok/s) [A={d:.1}s (gdn={d:.1} qsa={d:.1}) B={d:.1}s C={d:.1}s]\n", .{
+                    l + 1, g.layers, dt_s, if (dt_s > 0) eff_tok / dt_s else 0,
+                    @as(f64, @floatFromInt(sum_a_ns)) / 1e9,
+                    @as(f64, @floatFromInt(sum_gdn_ns)) / 1e9,
+                    @as(f64, @floatFromInt(sum_qsa_ns)) / 1e9,
+                    @as(f64, @floatFromInt(sum_b_ns)) / 1e9,
+                    @as(f64, @floatFromInt(sum_c_ns)) / 1e9,
+                });
+            }
+        } else if ((l & 1) == 1 or l + 1 == g.layers) {
+            const now_ns = Io.Clock.awake.now(self.io).nanoseconds;
+            const chunk_done: usize = (m * (l + 1)) / g.layers;
+            const global_done = self.prefill_base_off + chunk_done;
+            const global_tot = if (self.prefill_total_new > 0) self.prefill_total_new else m;
+            const base_ns = if (self.prefill_start_ns != 0) self.prefill_start_ns else t_macro0.nanoseconds;
+            const dt_s = @as(f64, @floatFromInt(now_ns - base_ns)) / 1e9;
+            const tps = if (dt_s > 0) @as(f64, @floatFromInt(global_done)) / dt_s else 0.0;
+            ui.updatePrefill(@min(global_done, global_tot), global_tot, tps, l);
         }
     }
 
@@ -1510,6 +1523,10 @@ pub fn forwardPrefillMacroWithScratch(self: *Engine, tokens: []const u32, want_l
         } else {
             const macro_x_last: []const f32 = @as([*]const f32, @ptrCast(@alignCast(macro_x_raw.?)))[(m - 1) * residual ..][0..residual];
             try self.device.uploadBytes(self.dev.x, std.mem.sliceAsBytes(macro_x_last));
+        }
+        if (self.mtp) |m_mtp| {
+            try self.device.driver.copyQueued(m_mtp.last_h_dev, self.dev.x, residual * f32_bytes);
+            m_mtp.has_h = true;
         }
         try self.mixDevice(self.head, self.dev.x, self.dev.input, self.dev.inject);
         try self.device.quantAct(self.dev.input, hidden);

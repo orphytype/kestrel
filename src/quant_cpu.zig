@@ -25,13 +25,18 @@ pub fn requireAvx2() !void {
         return error.BuildRequiresAvx2Fma;
     if (comptime builtin.os.tag == .windows) {
 
-        if (IsProcessorFeaturePresent(40) == 0) return error.UnsupportedCpu;
+        if (IsProcessorFeaturePresent(40) == 0) {
+            std.debug.print("error: this CPU doesn't support AVX2, which kestrel requires.\n", .{});
+            return error.UnsupportedCpu;
+        }
         const features = asm volatile ("cpuid"
             : [_] "={ecx}" (-> u32),
             : [_] "{eax}" (@as(u32, 1)),
             : .{ .eax = true, .ebx = true, .edx = true });
-        if ((features & (1 << 12)) == 0) return error.UnsupportedCpu; // FMA
-        if ((features & (1 << 29)) == 0) return error.UnsupportedCpu; // F16C
+        if ((features & (1 << 12)) == 0 or (features & (1 << 29)) == 0) {
+            std.debug.print("error: this CPU doesn't support FMA and F16C, which kestrel requires.\n", .{});
+            return error.UnsupportedCpu;
+        }
     }
 }
 
@@ -378,7 +383,7 @@ pub inline fn dotS8S8x32Avx2(a: I8x32, b: I8x32) i32 {
 }
 
 const SIGN_U64_LUT: [256]u64 = blk: {
-    @setEvalBranchQuota(10000);
+    @setEvalBranchQuota(100_000);
     var t: [256]u64 = undefined;
     for (0..256) |m| {
         var b8: [8]i8 = undefined;
@@ -390,9 +395,33 @@ const SIGN_U64_LUT: [256]u64 = blk: {
     break :blk t;
 };
 
-inline fn applySigns32(x: I8x32, s0: u8, s1: u8, s2: u8, s3: u8) I8x32 {
+const IQ3S_GRID_U32: [512]u32 = blk: {
+    @setEvalBranchQuota(100_000);
+    var t: [512]u32 = undefined;
+    for (0..512) |i| t[i] = iq.iq3sGrid(i);
+    break :blk t;
+};
+
+const IQ3XXS_GRID_U32: [256]u32 = blk: {
+    @setEvalBranchQuota(100_000);
+    var t: [256]u32 = undefined;
+    for (0..256) |i| t[i] = iq.iq3xxsGrid(i);
+    break :blk t;
+};
+
+const KSIGNS_IQ2XS_U8: [128]u8 = blk: {
+    @setEvalBranchQuota(100_000);
+    var t: [128]u8 = undefined;
+    for (0..128) |i| t[i] = iq.ksignsIq2xs(i);
+    break :blk t;
+};
+
+inline fn makeSignMask32(s0: u8, s1: u8, s2: u8, s3: u8) I8x32 {
     const q4: [4]u64 = .{ SIGN_U64_LUT[s0], SIGN_U64_LUT[s1], SIGN_U64_LUT[s2], SIGN_U64_LUT[s3] };
-    const vm: I8x32 = @bitCast(q4);
+    return @bitCast(q4);
+}
+
+inline fn applySignsVec32(x: I8x32, vm: I8x32) I8x32 {
     if (comptime HAS_AVX2) {
         return asm ("vpsignb %[m], %[x], %[res]"
             : [res] "=x" (-> I8x32),
@@ -401,6 +430,339 @@ inline fn applySigns32(x: I8x32, s0: u8, s1: u8, s2: u8, s3: u8) I8x32 {
         );
     } else {
         return x * vm;
+    }
+}
+
+inline fn applySigns32(x: I8x32, s0: u8, s1: u8, s2: u8, s3: u8) I8x32 {
+    return applySignsVec32(x, makeSignMask32(s0, s1, s2, s3));
+}
+
+inline fn unpackIq3s32(qs_ib: *const [8]u8, qhb: usize) U8x32 {
+    const w8: [8]u32 = .{
+        IQ3S_GRID_U32[@as(usize, qs_ib[0]) | ((qhb << 8) & 256)],
+        IQ3S_GRID_U32[@as(usize, qs_ib[1]) | ((qhb << 7) & 256)],
+        IQ3S_GRID_U32[@as(usize, qs_ib[2]) | ((qhb << 6) & 256)],
+        IQ3S_GRID_U32[@as(usize, qs_ib[3]) | ((qhb << 5) & 256)],
+        IQ3S_GRID_U32[@as(usize, qs_ib[4]) | ((qhb << 4) & 256)],
+        IQ3S_GRID_U32[@as(usize, qs_ib[5]) | ((qhb << 3) & 256)],
+        IQ3S_GRID_U32[@as(usize, qs_ib[6]) | ((qhb << 2) & 256)],
+        IQ3S_GRID_U32[@as(usize, qs_ib[7]) | ((qhb << 1) & 256)],
+    };
+    return @bitCast(w8);
+}
+
+inline fn unpackIq3xxs32(qs_ib: *const [8]u8) U8x32 {
+    const w8: [8]u32 = .{
+        IQ3XXS_GRID_U32[qs_ib[0]],
+        IQ3XXS_GRID_U32[qs_ib[1]],
+        IQ3XXS_GRID_U32[qs_ib[2]],
+        IQ3XXS_GRID_U32[qs_ib[3]],
+        IQ3XXS_GRID_U32[qs_ib[4]],
+        IQ3XXS_GRID_U32[qs_ib[5]],
+        IQ3XXS_GRID_U32[qs_ib[6]],
+        IQ3XXS_GRID_U32[qs_ib[7]],
+    };
+    return @bitCast(w8);
+}
+
+/// 4-row unrolled AVX2+F16C IQ3_S dot product (m = 1):
+/// Loads each quantized activation sub-block once and keeps F32x8 vector accumulators
+/// across all super-blocks, eliminating per-sub-block horizontal reductions.
+pub inline fn dot4RowsIq3sAvx2(
+    row0: []const u8,
+    row1: []const u8,
+    row2: []const u8,
+    row3: []const u8,
+    xq: []const ActQ8_32Cpu,
+    nb32: usize,
+) [4]f32 {
+    const nb256 = nb32 / 8;
+    var acc0: F32x8 = @splat(0.0);
+    var acc1: F32x8 = @splat(0.0);
+    var acc2: F32x8 = @splat(0.0);
+    var acc3: F32x8 = @splat(0.0);
+
+    for (0..nb256) |sb| {
+        const b0 = row0[sb * 110 ..][0..110];
+        const b1 = row1[sb * 110 ..][0..110];
+        const b2 = row2[sb * 110 ..][0..110];
+        const b3 = row3[sb * 110 ..][0..110];
+        const d0 = fp16ToF32(std.mem.readInt(u16, b0[0..2], .little));
+        const d1 = fp16ToF32(std.mem.readInt(u16, b1[0..2], .little));
+        const d2 = fp16ToF32(std.mem.readInt(u16, b2[0..2], .little));
+        const d3 = fp16ToF32(std.mem.readInt(u16, b3[0..2], .little));
+
+        for (0..8) |ib| {
+            const xp = &xq[sb * 8 + ib];
+            const xq_v: I8x32 = xp.q;
+            const xd = xp.d;
+            const sc_i = 106 + (ib >> 1);
+            const odd = (ib & 1) != 0;
+            const sc0: u32 = if (odd) (b0[sc_i] >> 4) else (b0[sc_i] & 15);
+            const sc1: u32 = if (odd) (b1[sc_i] >> 4) else (b1[sc_i] & 15);
+            const sc2: u32 = if (odd) (b2[sc_i] >> 4) else (b2[sc_i] & 15);
+            const sc3: u32 = if (odd) (b3[sc_i] >> 4) else (b3[sc_i] & 15);
+            const db0 = d0 * @as(f32, @floatFromInt(1 + 2 * sc0)) * xd;
+            const db1 = d1 * @as(f32, @floatFromInt(1 + 2 * sc1)) * xd;
+            const db2 = d2 * @as(f32, @floatFromInt(1 + 2 * sc2)) * xd;
+            const db3 = d3 * @as(f32, @floatFromInt(1 + 2 * sc3)) * xd;
+
+            const qs_off = 2 + ib * 8;
+            const sg_off = 74 + ib * 4;
+            const wu0 = unpackIq3s32(b0[qs_off..][0..8], b0[66 + ib]);
+            const wu1 = unpackIq3s32(b1[qs_off..][0..8], b1[66 + ib]);
+            const wu2 = unpackIq3s32(b2[qs_off..][0..8], b2[66 + ib]);
+            const wu3 = unpackIq3s32(b3[qs_off..][0..8], b3[66 + ib]);
+
+            const xs0 = applySigns32(xq_v, b0[sg_off], b0[sg_off + 1], b0[sg_off + 2], b0[sg_off + 3]);
+            const xs1 = applySigns32(xq_v, b1[sg_off], b1[sg_off + 1], b1[sg_off + 2], b1[sg_off + 3]);
+            const xs2 = applySigns32(xq_v, b2[sg_off], b2[sg_off + 1], b2[sg_off + 2], b2[sg_off + 3]);
+            const xs3 = applySigns32(xq_v, b3[sg_off], b3[sg_off + 1], b3[sg_off + 2], b3[sg_off + 3]);
+
+            const f0: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(wu0, xs0));
+            const f1: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(wu1, xs1));
+            const f2: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(wu2, xs2));
+            const f3: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(wu3, xs3));
+
+            acc0 = @mulAdd(F32x8, @splat(db0), f0, acc0);
+            acc1 = @mulAdd(F32x8, @splat(db1), f1, acc1);
+            acc2 = @mulAdd(F32x8, @splat(db2), f2, acc2);
+            acc3 = @mulAdd(F32x8, @splat(db3), f3, acc3);
+        }
+    }
+    return .{
+        @reduce(.Add, acc0),
+        @reduce(.Add, acc1),
+        @reduce(.Add, acc2),
+        @reduce(.Add, acc3),
+    };
+}
+
+/// 4-row unrolled AVX2+F16C IQ3_S batched dot product for nt in 1..8 tokens:
+/// Unpacks weight grids and sign masks once per 4x32 sub-block and reuses them across all `nt` tokens.
+pub inline fn dot4RowsIq3sBatchAvx2(
+    row0: []const u8,
+    row1: []const u8,
+    row2: []const u8,
+    row3: []const u8,
+    xq: []const ActQ8_32Cpu,
+    nb32: usize,
+    nt: usize,
+    out: *[4][8]f32,
+) void {
+    if (nt == 1) {
+        const v = dot4RowsIq3sAvx2(row0, row1, row2, row3, xq, nb32);
+        out[0][0] = v[0];
+        out[1][0] = v[1];
+        out[2][0] = v[2];
+        out[3][0] = v[3];
+        return;
+    }
+    const nb256 = nb32 / 8;
+    var acc: [4][8]F32x8 = @splat(@splat(@as(F32x8, @splat(0.0))));
+
+    for (0..nb256) |sb| {
+        const b0 = row0[sb * 110 ..][0..110];
+        const b1 = row1[sb * 110 ..][0..110];
+        const b2 = row2[sb * 110 ..][0..110];
+        const b3 = row3[sb * 110 ..][0..110];
+        const d0 = fp16ToF32(std.mem.readInt(u16, b0[0..2], .little));
+        const d1 = fp16ToF32(std.mem.readInt(u16, b1[0..2], .little));
+        const d2 = fp16ToF32(std.mem.readInt(u16, b2[0..2], .little));
+        const d3 = fp16ToF32(std.mem.readInt(u16, b3[0..2], .little));
+
+        for (0..8) |ib| {
+            const sc_i = 106 + (ib >> 1);
+            const odd = (ib & 1) != 0;
+            const sc0: u32 = if (odd) (b0[sc_i] >> 4) else (b0[sc_i] & 15);
+            const sc1: u32 = if (odd) (b1[sc_i] >> 4) else (b1[sc_i] & 15);
+            const sc2: u32 = if (odd) (b2[sc_i] >> 4) else (b2[sc_i] & 15);
+            const sc3: u32 = if (odd) (b3[sc_i] >> 4) else (b3[sc_i] & 15);
+            const db0 = d0 * @as(f32, @floatFromInt(1 + 2 * sc0));
+            const db1 = d1 * @as(f32, @floatFromInt(1 + 2 * sc1));
+            const db2 = d2 * @as(f32, @floatFromInt(1 + 2 * sc2));
+            const db3 = d3 * @as(f32, @floatFromInt(1 + 2 * sc3));
+
+            const qs_off = 2 + ib * 8;
+            const sg_off = 74 + ib * 4;
+            const wu0 = unpackIq3s32(b0[qs_off..][0..8], b0[66 + ib]);
+            const wu1 = unpackIq3s32(b1[qs_off..][0..8], b1[66 + ib]);
+            const wu2 = unpackIq3s32(b2[qs_off..][0..8], b2[66 + ib]);
+            const wu3 = unpackIq3s32(b3[qs_off..][0..8], b3[66 + ib]);
+
+            const vm0 = makeSignMask32(b0[sg_off], b0[sg_off + 1], b0[sg_off + 2], b0[sg_off + 3]);
+            const vm1 = makeSignMask32(b1[sg_off], b1[sg_off + 1], b1[sg_off + 2], b1[sg_off + 3]);
+            const vm2 = makeSignMask32(b2[sg_off], b2[sg_off + 1], b2[sg_off + 2], b2[sg_off + 3]);
+            const vm3 = makeSignMask32(b3[sg_off], b3[sg_off + 1], b3[sg_off + 2], b3[sg_off + 3]);
+
+            for (0..nt) |ti| {
+                const xp = &xq[ti * nb32 + sb * 8 + ib];
+                const xq_v: I8x32 = xp.q;
+                const xd = xp.d;
+                const f0: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(wu0, applySignsVec32(xq_v, vm0)));
+                const f1: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(wu1, applySignsVec32(xq_v, vm1)));
+                const f2: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(wu2, applySignsVec32(xq_v, vm2)));
+                const f3: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(wu3, applySignsVec32(xq_v, vm3)));
+                acc[0][ti] = @mulAdd(F32x8, @splat(db0 * xd), f0, acc[0][ti]);
+                acc[1][ti] = @mulAdd(F32x8, @splat(db1 * xd), f1, acc[1][ti]);
+                acc[2][ti] = @mulAdd(F32x8, @splat(db2 * xd), f2, acc[2][ti]);
+                acc[3][ti] = @mulAdd(F32x8, @splat(db3 * xd), f3, acc[3][ti]);
+            }
+        }
+    }
+    for (0..nt) |ti| {
+        out[0][ti] = @reduce(.Add, acc[0][ti]);
+        out[1][ti] = @reduce(.Add, acc[1][ti]);
+        out[2][ti] = @reduce(.Add, acc[2][ti]);
+        out[3][ti] = @reduce(.Add, acc[3][ti]);
+    }
+}
+
+/// 4-row unrolled AVX2+F16C IQ3_XXS dot product (m = 1).
+pub inline fn dot4RowsIq3xxsAvx2(
+    row0: []const u8,
+    row1: []const u8,
+    row2: []const u8,
+    row3: []const u8,
+    xq: []const ActQ8_32Cpu,
+    nb32: usize,
+) [4]f32 {
+    const nb256 = nb32 / 8;
+    var acc0: F32x8 = @splat(0.0);
+    var acc1: F32x8 = @splat(0.0);
+    var acc2: F32x8 = @splat(0.0);
+    var acc3: F32x8 = @splat(0.0);
+
+    for (0..nb256) |sb| {
+        const b0 = row0[sb * 98 ..][0..98];
+        const b1 = row1[sb * 98 ..][0..98];
+        const b2 = row2[sb * 98 ..][0..98];
+        const b3 = row3[sb * 98 ..][0..98];
+        const d0 = fp16ToF32(std.mem.readInt(u16, b0[0..2], .little)) * 0.5;
+        const d1 = fp16ToF32(std.mem.readInt(u16, b1[0..2], .little)) * 0.5;
+        const d2 = fp16ToF32(std.mem.readInt(u16, b2[0..2], .little)) * 0.5;
+        const d3 = fp16ToF32(std.mem.readInt(u16, b3[0..2], .little)) * 0.5;
+
+        for (0..8) |ib| {
+            const xp = &xq[sb * 8 + ib];
+            const xq_v: I8x32 = xp.q;
+            const xd = xp.d;
+            const aux_off = 66 + ib * 4;
+            const a0 = std.mem.readInt(u32, b0[aux_off..][0..4], .little);
+            const a1 = std.mem.readInt(u32, b1[aux_off..][0..4], .little);
+            const a2 = std.mem.readInt(u32, b2[aux_off..][0..4], .little);
+            const a3 = std.mem.readInt(u32, b3[aux_off..][0..4], .little);
+
+            const db0 = d0 * (0.5 + @as(f32, @floatFromInt(a0 >> 28))) * xd;
+            const db1 = d1 * (0.5 + @as(f32, @floatFromInt(a1 >> 28))) * xd;
+            const db2 = d2 * (0.5 + @as(f32, @floatFromInt(a2 >> 28))) * xd;
+            const db3 = d3 * (0.5 + @as(f32, @floatFromInt(a3 >> 28))) * xd;
+
+            const qs_off = 2 + ib * 8;
+            const wu0 = unpackIq3xxs32(b0[qs_off..][0..8]);
+            const wu1 = unpackIq3xxs32(b1[qs_off..][0..8]);
+            const wu2 = unpackIq3xxs32(b2[qs_off..][0..8]);
+            const wu3 = unpackIq3xxs32(b3[qs_off..][0..8]);
+
+            const xs0 = applySigns32(xq_v, KSIGNS_IQ2XS_U8[a0 & 127], KSIGNS_IQ2XS_U8[(a0 >> 7) & 127], KSIGNS_IQ2XS_U8[(a0 >> 14) & 127], KSIGNS_IQ2XS_U8[(a0 >> 21) & 127]);
+            const xs1 = applySigns32(xq_v, KSIGNS_IQ2XS_U8[a1 & 127], KSIGNS_IQ2XS_U8[(a1 >> 7) & 127], KSIGNS_IQ2XS_U8[(a1 >> 14) & 127], KSIGNS_IQ2XS_U8[(a1 >> 21) & 127]);
+            const xs2 = applySigns32(xq_v, KSIGNS_IQ2XS_U8[a2 & 127], KSIGNS_IQ2XS_U8[(a2 >> 7) & 127], KSIGNS_IQ2XS_U8[(a2 >> 14) & 127], KSIGNS_IQ2XS_U8[(a2 >> 21) & 127]);
+            const xs3 = applySigns32(xq_v, KSIGNS_IQ2XS_U8[a3 & 127], KSIGNS_IQ2XS_U8[(a3 >> 7) & 127], KSIGNS_IQ2XS_U8[(a3 >> 14) & 127], KSIGNS_IQ2XS_U8[(a3 >> 21) & 127]);
+
+            const f0: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(wu0, xs0));
+            const f1: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(wu1, xs1));
+            const f2: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(wu2, xs2));
+            const f3: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(wu3, xs3));
+
+            acc0 = @mulAdd(F32x8, @splat(db0), f0, acc0);
+            acc1 = @mulAdd(F32x8, @splat(db1), f1, acc1);
+            acc2 = @mulAdd(F32x8, @splat(db2), f2, acc2);
+            acc3 = @mulAdd(F32x8, @splat(db3), f3, acc3);
+        }
+    }
+    return .{
+        @reduce(.Add, acc0),
+        @reduce(.Add, acc1),
+        @reduce(.Add, acc2),
+        @reduce(.Add, acc3),
+    };
+}
+
+/// 4-row unrolled AVX2+F16C IQ3_XXS batched dot product for nt in 1..8 tokens.
+pub inline fn dot4RowsIq3xxsBatchAvx2(
+    row0: []const u8,
+    row1: []const u8,
+    row2: []const u8,
+    row3: []const u8,
+    xq: []const ActQ8_32Cpu,
+    nb32: usize,
+    nt: usize,
+    out: *[4][8]f32,
+) void {
+    if (nt == 1) {
+        const v = dot4RowsIq3xxsAvx2(row0, row1, row2, row3, xq, nb32);
+        out[0][0] = v[0];
+        out[1][0] = v[1];
+        out[2][0] = v[2];
+        out[3][0] = v[3];
+        return;
+    }
+    const nb256 = nb32 / 8;
+    var acc: [4][8]F32x8 = @splat(@splat(@as(F32x8, @splat(0.0))));
+
+    for (0..nb256) |sb| {
+        const b0 = row0[sb * 98 ..][0..98];
+        const b1 = row1[sb * 98 ..][0..98];
+        const b2 = row2[sb * 98 ..][0..98];
+        const b3 = row3[sb * 98 ..][0..98];
+        const d0 = fp16ToF32(std.mem.readInt(u16, b0[0..2], .little)) * 0.5;
+        const d1 = fp16ToF32(std.mem.readInt(u16, b1[0..2], .little)) * 0.5;
+        const d2 = fp16ToF32(std.mem.readInt(u16, b2[0..2], .little)) * 0.5;
+        const d3 = fp16ToF32(std.mem.readInt(u16, b3[0..2], .little)) * 0.5;
+
+        for (0..8) |ib| {
+            const aux_off = 66 + ib * 4;
+            const a0 = std.mem.readInt(u32, b0[aux_off..][0..4], .little);
+            const a1 = std.mem.readInt(u32, b1[aux_off..][0..4], .little);
+            const a2 = std.mem.readInt(u32, b2[aux_off..][0..4], .little);
+            const a3 = std.mem.readInt(u32, b3[aux_off..][0..4], .little);
+
+            const db0 = d0 * (0.5 + @as(f32, @floatFromInt(a0 >> 28)));
+            const db1 = d1 * (0.5 + @as(f32, @floatFromInt(a1 >> 28)));
+            const db2 = d2 * (0.5 + @as(f32, @floatFromInt(a2 >> 28)));
+            const db3 = d3 * (0.5 + @as(f32, @floatFromInt(a3 >> 28)));
+
+            const qs_off = 2 + ib * 8;
+            const wu0 = unpackIq3xxs32(b0[qs_off..][0..8]);
+            const wu1 = unpackIq3xxs32(b1[qs_off..][0..8]);
+            const wu2 = unpackIq3xxs32(b2[qs_off..][0..8]);
+            const wu3 = unpackIq3xxs32(b3[qs_off..][0..8]);
+
+            const vm0 = makeSignMask32(KSIGNS_IQ2XS_U8[a0 & 127], KSIGNS_IQ2XS_U8[(a0 >> 7) & 127], KSIGNS_IQ2XS_U8[(a0 >> 14) & 127], KSIGNS_IQ2XS_U8[(a0 >> 21) & 127]);
+            const vm1 = makeSignMask32(KSIGNS_IQ2XS_U8[a1 & 127], KSIGNS_IQ2XS_U8[(a1 >> 7) & 127], KSIGNS_IQ2XS_U8[(a1 >> 14) & 127], KSIGNS_IQ2XS_U8[(a1 >> 21) & 127]);
+            const vm2 = makeSignMask32(KSIGNS_IQ2XS_U8[a2 & 127], KSIGNS_IQ2XS_U8[(a2 >> 7) & 127], KSIGNS_IQ2XS_U8[(a2 >> 14) & 127], KSIGNS_IQ2XS_U8[(a2 >> 21) & 127]);
+            const vm3 = makeSignMask32(KSIGNS_IQ2XS_U8[a3 & 127], KSIGNS_IQ2XS_U8[(a3 >> 7) & 127], KSIGNS_IQ2XS_U8[(a3 >> 14) & 127], KSIGNS_IQ2XS_U8[(a3 >> 21) & 127]);
+
+            for (0..nt) |ti| {
+                const xp = &xq[ti * nb32 + sb * 8 + ib];
+                const xq_v: I8x32 = xp.q;
+                const xd = xp.d;
+                const f0: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(wu0, applySignsVec32(xq_v, vm0)));
+                const f1: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(wu1, applySignsVec32(xq_v, vm1)));
+                const f2: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(wu2, applySignsVec32(xq_v, vm2)));
+                const f3: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(wu3, applySignsVec32(xq_v, vm3)));
+                acc[0][ti] = @mulAdd(F32x8, @splat(db0 * xd), f0, acc[0][ti]);
+                acc[1][ti] = @mulAdd(F32x8, @splat(db1 * xd), f1, acc[1][ti]);
+                acc[2][ti] = @mulAdd(F32x8, @splat(db2 * xd), f2, acc[2][ti]);
+                acc[3][ti] = @mulAdd(F32x8, @splat(db3 * xd), f3, acc[3][ti]);
+            }
+        }
+    }
+    for (0..nt) |ti| {
+        out[0][ti] = @reduce(.Add, acc[0][ti]);
+        out[1][ti] = @reduce(.Add, acc[1][ti]);
+        out[2][ti] = @reduce(.Add, acc[2][ti]);
+        out[3][ti] = @reduce(.Add, acc[3][ti]);
     }
 }
 
@@ -912,63 +1274,44 @@ pub fn dotRowQ8BatchAvx2(
             }
         },
         .iq3_s => {
+            var acc: [12]F32x8 = @splat(@as(F32x8, @splat(0.0)));
             for (0..nb256) |sb| {
                 const blk = raw[sb * 110 ..][0..110];
                 const d = fp16ToF32(std.mem.readInt(u16, blk[0..2], .little));
-                const qs = blk[2..66];
-                const qh = blk[66..74];
-                const signs = blk[74..106];
-                const scales = blk[106..110];
                 for (0..8) |ib| {
-                    const scb = scales[ib >> 1];
-                    const sc: u8 = if ((ib & 1) != 0) (scb >> 4) else (scb & 15);
-                    const db = d * @as(f32, @floatFromInt(1 + 2 * @as(u32, sc)));
-                    const qhb: usize = qh[ib];
-                    var wbuf: [32]u8 align(32) = undefined;
-                    inline for (0..4) |l| {
-                        const idx0: usize = @as(usize, qs[ib * 8 + 2 * l]) | ((qhb << @intCast(8 - 2 * l)) & 256);
-                        const idx1: usize = @as(usize, qs[ib * 8 + 2 * l + 1]) | ((qhb << @intCast(7 - 2 * l)) & 256);
-                        std.mem.writeInt(u32, wbuf[l * 8 ..][0..4], iq.iq3sGrid(idx0), .little);
-                        std.mem.writeInt(u32, wbuf[l * 8 + 4 ..][0..4], iq.iq3sGrid(idx1), .little);
-                    }
-                    const wu: U8x32 = wbuf;
-                    const s0 = signs[ib * 4 + 0];
-                    const s1 = signs[ib * 4 + 1];
-                    const s2 = signs[ib * 4 + 2];
-                    const s3 = signs[ib * 4 + 3];
+                    const scb = blk[106 + (ib >> 1)];
+                    const sc: u32 = if ((ib & 1) != 0) (scb >> 4) else (scb & 15);
+                    const db = d * @as(f32, @floatFromInt(1 + 2 * sc));
+                    const wu = unpackIq3s32(blk[2 + ib * 8 ..][0..8], blk[66 + ib]);
+                    const sg_off = 74 + ib * 4;
+                    const vm = makeSignMask32(blk[sg_off], blk[sg_off + 1], blk[sg_off + 2], blk[sg_off + 3]);
                     for (0..m) |ti| {
                         const xp = &xq[ti * nb32 + sb * 8 + ib];
-                        const xs = applySigns32(xp.q, s0, s1, s2, s3);
-                        out[ti] += @as(f32, @floatFromInt(dotU8S8x32Avx2(wu, xs))) * (db * xp.d);
+                        const f: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(wu, applySignsVec32(xp.q, vm)));
+                        acc[ti] = @mulAdd(F32x8, @splat(db * xp.d), f, acc[ti]);
                     }
                 }
             }
+            for (0..m) |ti| out[ti] = @reduce(.Add, acc[ti]);
         },
         .iq3_xxs => {
+            var acc: [12]F32x8 = @splat(@as(F32x8, @splat(0.0)));
             for (0..nb256) |sb| {
                 const blk = raw[sb * 98 ..][0..98];
-                const d = fp16ToF32(std.mem.readInt(u16, blk[0..2], .little));
-                const qs = blk[2..66];
+                const d = fp16ToF32(std.mem.readInt(u16, blk[0..2], .little)) * 0.5;
                 for (0..8) |ib| {
                     const aux = std.mem.readInt(u32, blk[66 + ib * 4 ..][0..4], .little);
-                    const db = d * (0.5 + @as(f32, @floatFromInt(aux >> 28))) * 0.5;
-                    var wbuf: [32]u8 align(32) = undefined;
-                    inline for (0..4) |l| {
-                        std.mem.writeInt(u32, wbuf[l * 8 ..][0..4], iq.iq3xxsGrid(qs[ib * 8 + 2 * l]), .little);
-                        std.mem.writeInt(u32, wbuf[l * 8 + 4 ..][0..4], iq.iq3xxsGrid(qs[ib * 8 + 2 * l + 1]), .little);
-                    }
-                    const wu: U8x32 = wbuf;
-                    const s0 = iq.ksignsIq2xs(aux & 127);
-                    const s1 = iq.ksignsIq2xs((aux >> 7) & 127);
-                    const s2 = iq.ksignsIq2xs((aux >> 14) & 127);
-                    const s3 = iq.ksignsIq2xs((aux >> 21) & 127);
+                    const db = d * (0.5 + @as(f32, @floatFromInt(aux >> 28)));
+                    const wu = unpackIq3xxs32(blk[2 + ib * 8 ..][0..8]);
+                    const vm = makeSignMask32(KSIGNS_IQ2XS_U8[aux & 127], KSIGNS_IQ2XS_U8[(aux >> 7) & 127], KSIGNS_IQ2XS_U8[(aux >> 14) & 127], KSIGNS_IQ2XS_U8[(aux >> 21) & 127]);
                     for (0..m) |ti| {
                         const xp = &xq[ti * nb32 + sb * 8 + ib];
-                        const xs = applySigns32(xp.q, s0, s1, s2, s3);
-                        out[ti] += @as(f32, @floatFromInt(dotU8S8x32Avx2(wu, xs))) * (db * xp.d);
+                        const f: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(wu, applySignsVec32(xp.q, vm)));
+                        acc[ti] = @mulAdd(F32x8, @splat(db * xp.d), f, acc[ti]);
                     }
                 }
             }
+            for (0..m) |ti| out[ti] = @reduce(.Add, acc[ti]);
         },
         .iq4_nl => {
             const lut: [16]i8 = comptime blk: {

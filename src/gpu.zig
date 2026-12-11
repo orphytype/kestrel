@@ -14,7 +14,7 @@ fn hkv(h: usize) usize {
 }
 const binary = @embedFile("q4_lite_bin");
 const dp4a_bin = @embedFile("dp4a_bin");
-const acm_grf256_bin: []const u8 = if (build_options.is_acm) @embedFile("acm_grf256_bin") else &.{};
+const acm_grf256_bin: []const u8 = @embedFile("acm_grf256_bin");
 
 const mat_types = [_]gguf.GgmlType{ .f32, .f16, .q4_xe2, .q8_0, .q8_xe2, .q4_k, .q5_k, .q6_k, .iq3_xxs, .iq4_nl, .iq3_s, .iq4_xs, .bf16 };
 const capacity = g.vocab * @sizeOf(f32);
@@ -101,11 +101,16 @@ pub const Gpu = struct {
     router_k: ze.ZeKernelHandle = undefined,
     router_hybrid_k: ze.ZeKernelHandle = undefined,
     router_resident_k: ze.ZeKernelHandle = undefined,
+    router_verify_mb_k: ze.ZeKernelHandle = undefined,
     moe_gu_hybrid_k: ze.ZeKernelHandle = undefined,
     moe_dn_hybrid_k: ze.ZeKernelHandle = undefined,
     moe_gu_hybrid_xe2_k: ze.ZeKernelHandle = undefined,
     moe_gu_hybrid_xe2_q8_k: ze.ZeKernelHandle = undefined,
     moe_dn_hybrid_xe2_k: ze.ZeKernelHandle = undefined,
+    moe_gu_hybrid_iq3s_q8_k: ze.ZeKernelHandle = undefined,
+    moe_dn_hybrid_iq3s_k: ze.ZeKernelHandle = undefined,
+    moe_gu_hybrid_iq3xxs_q8_k: ze.ZeKernelHandle = undefined,
+    moe_dn_hybrid_iq3xxs_k: ze.ZeKernelHandle = undefined,
     moe_merge_scatter_hybrid_k: ze.ZeKernelHandle = undefined,
     qsa_k: ze.ZeKernelHandle = undefined,
     qsa_packets_k: ze.ZeKernelHandle = undefined,
@@ -155,6 +160,14 @@ pub const Gpu = struct {
     sealkv_merge_b_k: ze.ZeKernelHandle = undefined,
     sealkv_causal_k: ze.ZeKernelHandle = undefined,
     sealkv_verify_k: ze.ZeKernelHandle = undefined,
+    sealkv_verify_m4_k: ?ze.ZeKernelHandle = null,
+    sealkv_decode_tile_k: ?ze.ZeKernelHandle = null,
+    sealkv_pf_tile_k: ?ze.ZeKernelHandle = null,
+    sealkv_pf_dense_k: ?ze.ZeKernelHandle = null,
+    sealkv_tile_k: ?[*]u8 = null,
+    sealkv_tile_v: ?[*]u8 = null,
+    sealkv_lse_mx: ?[*]u8 = null,
+    sealkv_lse_sm: ?[*]u8 = null,
     sealkv_cb: [*]u8 = undefined,
     sealkv_rht: [*]u8 = undefined,
     dflash_rmsnorm_k: ze.ZeKernelHandle = undefined,
@@ -201,6 +214,20 @@ pub const Gpu = struct {
     gemm_q4xe2_smallm_k: ze.ZeKernelHandle = undefined,
     moe_gu_batch_q8_k: ?ze.ZeKernelHandle = null,
     moe_dn_batch_k: ?ze.ZeKernelHandle = null,
+    moe_gu_iq3s_batch_q8_k: ?ze.ZeKernelHandle = null,
+    moe_dn_iq3s_batch_k: ?ze.ZeKernelHandle = null,
+    moe_gu_iq3xxs_batch_q8_k: ?ze.ZeKernelHandle = null,
+    moe_gu_mixed_batch_q8_k: ?ze.ZeKernelHandle = null,
+    moe_dn_iq3xxs_batch_k: ?ze.ZeKernelHandle = null,
+    moe_gu_m8_batch_q8_k: ?ze.ZeKernelHandle = null,
+    moe_gu_iq3s_m8_batch_q8_k: ?ze.ZeKernelHandle = null,
+    moe_gu_iq3xxs_m8_batch_q8_k: ?ze.ZeKernelHandle = null,
+    moe_gu_mixed_m8_batch_q8_k: ?ze.ZeKernelHandle = null,
+    moe_dn_m8_batch_k: ?ze.ZeKernelHandle = null,
+    moe_dn_iq3s_m8_batch_k: ?ze.ZeKernelHandle = null,
+    moe_dn_iq3xxs_m8_batch_k: ?ze.ZeKernelHandle = null,
+    mtp_rms_norm_k: ze.ZeKernelHandle = undefined,
+    mtp_add_broadcast_k: ze.ZeKernelHandle = undefined,
     moe_count: usize = 0,
     expert_table: [*]u8 = undefined,
     expert_hidden: [*]u8 = undefined,
@@ -239,8 +266,8 @@ pub const Gpu = struct {
         }
         const module = self.driver.loadNativeModule(binary) catch |err| {
             std.debug.print(
-                "[gpu] Failed to load AOT kernels compiled for '{s}' on '{s}' (device 0x{x:0>4}).\n" ++
-                    "      Download the matching release zip (bmg_g21 for B570/B580/Pro B50/B60, bmg_g31 for Pro B65/B70, acm_g10 for A770).\n",
+                "error: this build targets '{s}', which doesn't match '{s}' (0x{x:0>4}).\n" ++
+                    "Grab the matching release zip: bmg_g21 (B570/B580/Pro B50/B60), bmg_g31 (Pro B65/B70), or acm_g10 (A750/A770).\n",
                 .{ build_options.gpu_arch, self.driver.deviceName(), self.driver.props.device_id },
             );
             return err;
@@ -259,17 +286,15 @@ pub const Gpu = struct {
             return err;
         };
         self.driver.mod_dp4a = fast_module;
-        const xmx_module = if (build_options.is_acm) blk_x: {
-            const xm = self.driver.loadNativeModule(acm_grf256_bin) catch |err| {
-                std.debug.print(
-                    "[gpu] Failed to load AOT grf256 module compiled for '{s}' on '{s}' (device 0x{x:0>4}).\n",
-                    .{ build_options.gpu_arch, self.driver.deviceName(), self.driver.props.device_id },
-                );
-                return err;
-            };
-            self.driver.mod_xmx = xm;
-            break :blk_x xm;
-        } else fast_module;
+        const grf256_module = self.driver.loadNativeModule(acm_grf256_bin) catch |err| {
+            std.debug.print(
+                "[gpu] Failed to load AOT grf256 module compiled for '{s}' on '{s}' (device 0x{x:0>4}).\n",
+                .{ build_options.gpu_arch, self.driver.deviceName(), self.driver.props.device_id },
+            );
+            return err;
+        };
+        self.driver.mod_xmx = grf256_module;
+        const xmx_module = if (build_options.is_acm) grf256_module else fast_module;
         const fast_names = [_][*:0]const u8{
             "linear_q4k_m1_sg16",   "linear_q5k_m1_sg16",   "linear_q6k_m1_sg16",  "linear_q8_0_m1_sg16",
             "linear_iq4xs_m1_sg16", "linear_iq4nl_m1_sg16", "linear_iq3s_m1_sg16", "linear_iq3xxs_m1_sg16",
@@ -319,11 +344,16 @@ pub const Gpu = struct {
         self.router_k = try self.driver.createKernel(fast_module, "router_top8_sg16");
         self.router_hybrid_k = try self.driver.createKernel(fast_module, "router_top8_hybrid_sg16");
         self.router_resident_k = try self.driver.createKernel(fast_module, "router_top8_resident_sg16");
+        self.router_verify_mb_k = try self.driver.createKernel(fast_module, "router_top8_verify_mb_sg16");
         self.moe_gu_hybrid_k = try self.driver.createKernel(fast_module, "moe_gu_hybrid_dp4a");
         self.moe_dn_hybrid_k = try self.driver.createKernel(fast_module, "moe_dn_hybrid_dp4a");
         self.moe_gu_hybrid_xe2_k = try self.driver.createKernel(fast_module, "moe_gu_hybrid_xe2_dp4a");
         self.moe_gu_hybrid_xe2_q8_k = try self.driver.createKernel(fast_module, "moe_gu_hybrid_xe2_q8_dp4a");
         self.moe_dn_hybrid_xe2_k = try self.driver.createKernel(fast_module, "moe_dn_hybrid_xe2_dp4a");
+        self.moe_gu_hybrid_iq3s_q8_k = try self.driver.createKernel(fast_module, "moe_gu_hybrid_iq3s_q8_dp4a");
+        self.moe_dn_hybrid_iq3s_k = try self.driver.createKernel(fast_module, "moe_dn_hybrid_iq3s_dp4a");
+        self.moe_gu_hybrid_iq3xxs_q8_k = try self.driver.createKernel(fast_module, "moe_gu_hybrid_iq3xxs_q8_dp4a");
+        self.moe_dn_hybrid_iq3xxs_k = try self.driver.createKernel(fast_module, "moe_dn_hybrid_iq3xxs_dp4a");
         self.moe_merge_scatter_hybrid_k = try self.driver.createKernel(fast_module, "moe_merge_scatter_hybrid");
         self.qsa_k = try self.driver.createKernel(fast_module, "qsa_exact_sg16");
         self.qsa_packets_k = try self.driver.createKernel(fast_module, "qsa_packets_sg16");
@@ -374,8 +404,14 @@ pub const Gpu = struct {
         self.sealkv_decode_k = try self.driver.createKernel(xmx_module, "sealkv_decode_splitk_sg16");
         self.sealkv_merge_k = try self.driver.createKernel(fast_module, "sealkv_lse_merge_gate_sg16");
         self.sealkv_merge_b_k = try self.driver.createKernel(fast_module, "sealkv_lse_merge_gate_batched_sg16");
-        self.sealkv_causal_k = try self.driver.createKernel(xmx_module, "sealkv_causal_prefill_sg16");
-        self.sealkv_verify_k = try self.driver.createKernel(xmx_module, "sealkv_verify_splitk_sg16");
+        self.sealkv_causal_k = try self.driver.createKernel(grf256_module, "sealkv_causal_prefill_sg16");
+        self.sealkv_verify_k = try self.driver.createKernel(grf256_module, "sealkv_verify_splitk_sg16");
+        if (!build_options.is_acm) {
+            self.sealkv_verify_m4_k = try self.driver.createKernel(grf256_module, "sealkv_verify_m4_splitk_sg16");
+            self.sealkv_decode_tile_k = try self.driver.createKernel(grf256_module, "sealkv_decode_tile_f16_sg16");
+            self.sealkv_pf_tile_k = try self.driver.createKernel(grf256_module, "sealkv_prefill_f16_tile_sg16");
+            self.sealkv_pf_dense_k = try self.driver.createKernel(grf256_module, "sealkv_prefill_dense_final_sg16");
+        }
         self.dflash_rmsnorm_k = try self.driver.createKernel(fast_module, "dflash_rmsnorm_sg16");
         self.dflash_conv_k = try self.driver.createKernel(fast_module, "dflash_grouped_conv_sg16");
         self.dflash_kv_append_k = try self.driver.createKernel(fast_module, "dflash_kv_append_sg16");
@@ -417,10 +453,36 @@ pub const Gpu = struct {
         self.gemm_f32_xmx_k = try self.driver.createKernel(fast_module, "gemm_f32_xmx_sg16");
         self.moe_gu_batch_q8_k = try self.driver.createKernel(xmx_module, "moe_gu_q4xe2_batch_q8_sg16");
         self.moe_dn_batch_k = try self.driver.createKernel(fast_module, "moe_dn_q4xe2_batch_sg16");
+        self.moe_gu_iq3s_batch_q8_k = try self.driver.createKernel(fast_module, "moe_gu_iq3s_batch_q8_sg16");
+        self.moe_dn_iq3s_batch_k = try self.driver.createKernel(fast_module, "moe_dn_iq3s_batch_sg16");
+        self.moe_gu_iq3xxs_batch_q8_k = try self.driver.createKernel(fast_module, "moe_gu_iq3xxs_batch_q8_sg16");
+        self.moe_gu_mixed_batch_q8_k = try self.driver.createKernel(fast_module, "moe_gu_mixed_batch_q8_sg16");
+        self.moe_dn_iq3xxs_batch_k = try self.driver.createKernel(fast_module, "moe_dn_iq3xxs_batch_sg16");
+        self.moe_gu_m8_batch_q8_k = try self.driver.createKernel(fast_module, "moe_gu_q4xe2_m8_batch_q8_sg16");
+        self.moe_gu_iq3s_m8_batch_q8_k = try self.driver.createKernel(fast_module, "moe_gu_iq3s_m8_batch_q8_sg16");
+        self.moe_gu_iq3xxs_m8_batch_q8_k = try self.driver.createKernel(fast_module, "moe_gu_iq3xxs_m8_batch_q8_sg16");
+        self.moe_gu_mixed_m8_batch_q8_k = try self.driver.createKernel(fast_module, "moe_gu_mixed_m8_batch_q8_sg16");
+        self.moe_dn_m8_batch_k = try self.driver.createKernel(fast_module, "moe_dn_q4xe2_m8_batch_sg16");
+        self.moe_dn_iq3s_m8_batch_k = try self.driver.createKernel(fast_module, "moe_dn_iq3s_m8_batch_sg16");
+        self.moe_dn_iq3xxs_m8_batch_k = try self.driver.createKernel(fast_module, "moe_dn_iq3xxs_m8_batch_sg16");
+        self.mtp_rms_norm_k = try self.driver.createKernel(fast_module, "mtp_rms_norm_sg16");
+        self.mtp_add_broadcast_k = try self.driver.createKernel(fast_module, "mtp_add_broadcast_f32");
         // VRAM-only MoE kernels only dereference Device USM pointers in Expert descriptors;
         // passing DEVICE (2) instead of HOST|DEVICE|SHARED (7) avoids WDDM residency tracking of the multi-GiB Host USM L2 cache!
         try self.driver.setIndirectAccess(self.moe_gu_batch_q8_k.?, 2);
         try self.driver.setIndirectAccess(self.moe_dn_batch_k.?, 2);
+        try self.driver.setIndirectAccess(self.moe_gu_iq3s_batch_q8_k.?, 2);
+        try self.driver.setIndirectAccess(self.moe_dn_iq3s_batch_k.?, 2);
+        try self.driver.setIndirectAccess(self.moe_gu_iq3xxs_batch_q8_k.?, 2);
+        try self.driver.setIndirectAccess(self.moe_gu_mixed_batch_q8_k.?, 2);
+        try self.driver.setIndirectAccess(self.moe_dn_iq3xxs_batch_k.?, 2);
+        try self.driver.setIndirectAccess(self.moe_gu_m8_batch_q8_k.?, 2);
+        try self.driver.setIndirectAccess(self.moe_gu_iq3s_m8_batch_q8_k.?, 2);
+        try self.driver.setIndirectAccess(self.moe_gu_iq3xxs_m8_batch_q8_k.?, 2);
+        try self.driver.setIndirectAccess(self.moe_gu_mixed_m8_batch_q8_k.?, 2);
+        try self.driver.setIndirectAccess(self.moe_dn_m8_batch_k.?, 2);
+        try self.driver.setIndirectAccess(self.moe_dn_iq3s_m8_batch_k.?, 2);
+        try self.driver.setIndirectAccess(self.moe_dn_iq3xxs_m8_batch_k.?, 2);
 
         try self.driver.setIndirectAccess(self.moe_idx[0], 1 | 2 | 4);
         try self.driver.setIndirectAccess(self.moe_idx[1], 1 | 2 | 4);
@@ -429,6 +491,10 @@ pub const Gpu = struct {
         try self.driver.setIndirectAccess(self.moe_gu_hybrid_xe2_k, 2);
         try self.driver.setIndirectAccess(self.moe_gu_hybrid_xe2_q8_k, 2);
         try self.driver.setIndirectAccess(self.moe_dn_hybrid_xe2_k, 2);
+        try self.driver.setIndirectAccess(self.moe_gu_hybrid_iq3s_q8_k, 2);
+        try self.driver.setIndirectAccess(self.moe_dn_hybrid_iq3s_k, 2);
+        try self.driver.setIndirectAccess(self.moe_gu_hybrid_iq3xxs_q8_k, 2);
+        try self.driver.setIndirectAccess(self.moe_dn_hybrid_iq3xxs_k, 2);
         try self.driver.setIndirectAccess(self.moe_gu_grp_k, 2);
         try self.driver.setIndirectAccess(self.moe_dn_grp_k, 2);
         try self.driver.setIndirectAccess(self.moe_gu_xe2_m16_k, 2);
@@ -470,11 +536,16 @@ pub const Gpu = struct {
         self.driver.destroyKernel(self.router_k);
         self.driver.destroyKernel(self.router_hybrid_k);
         self.driver.destroyKernel(self.router_resident_k);
+        self.driver.destroyKernel(self.router_verify_mb_k);
         self.driver.destroyKernel(self.moe_gu_hybrid_k);
         self.driver.destroyKernel(self.moe_dn_hybrid_k);
         self.driver.destroyKernel(self.moe_gu_hybrid_xe2_k);
         self.driver.destroyKernel(self.moe_gu_hybrid_xe2_q8_k);
         self.driver.destroyKernel(self.moe_dn_hybrid_xe2_k);
+        self.driver.destroyKernel(self.moe_gu_hybrid_iq3s_q8_k);
+        self.driver.destroyKernel(self.moe_dn_hybrid_iq3s_k);
+        self.driver.destroyKernel(self.moe_gu_hybrid_iq3xxs_q8_k);
+        self.driver.destroyKernel(self.moe_dn_hybrid_iq3xxs_k);
         self.driver.destroyKernel(self.moe_merge_scatter_hybrid_k);
         self.driver.destroyKernel(self.qsa_k);
         self.driver.destroyKernel(self.qsa_packets_k);
@@ -520,6 +591,10 @@ pub const Gpu = struct {
         self.driver.destroyKernel(self.sealkv_merge_b_k);
         self.driver.destroyKernel(self.sealkv_causal_k);
         self.driver.destroyKernel(self.sealkv_verify_k);
+        if (self.sealkv_verify_m4_k) |k| self.driver.destroyKernel(k);
+        if (self.sealkv_decode_tile_k) |k| self.driver.destroyKernel(k);
+        if (self.sealkv_pf_tile_k) |k| self.driver.destroyKernel(k);
+        if (self.sealkv_pf_dense_k) |k| self.driver.destroyKernel(k);
         self.driver.destroyKernel(self.dflash_rmsnorm_k);
         self.driver.destroyKernel(self.dflash_conv_k);
         self.driver.destroyKernel(self.dflash_kv_append_k);
@@ -558,6 +633,20 @@ pub const Gpu = struct {
         if (self.gemm_f32_xmx_k) |k| self.driver.destroyKernel(k);
         if (self.moe_gu_batch_q8_k) |k| self.driver.destroyKernel(k);
         if (self.moe_dn_batch_k) |k| self.driver.destroyKernel(k);
+        if (self.moe_gu_iq3s_batch_q8_k) |k| self.driver.destroyKernel(k);
+        if (self.moe_dn_iq3s_batch_k) |k| self.driver.destroyKernel(k);
+        if (self.moe_gu_iq3xxs_batch_q8_k) |k| self.driver.destroyKernel(k);
+        if (self.moe_gu_mixed_batch_q8_k) |k| self.driver.destroyKernel(k);
+        if (self.moe_dn_iq3xxs_batch_k) |k| self.driver.destroyKernel(k);
+        if (self.moe_gu_m8_batch_q8_k) |k| self.driver.destroyKernel(k);
+        if (self.moe_gu_iq3s_m8_batch_q8_k) |k| self.driver.destroyKernel(k);
+        if (self.moe_gu_iq3xxs_m8_batch_q8_k) |k| self.driver.destroyKernel(k);
+        if (self.moe_gu_mixed_m8_batch_q8_k) |k| self.driver.destroyKernel(k);
+        if (self.moe_dn_m8_batch_k) |k| self.driver.destroyKernel(k);
+        if (self.moe_dn_iq3s_m8_batch_k) |k| self.driver.destroyKernel(k);
+        if (self.moe_dn_iq3xxs_m8_batch_k) |k| self.driver.destroyKernel(k);
+        self.driver.destroyKernel(self.mtp_rms_norm_k);
+        self.driver.destroyKernel(self.mtp_add_broadcast_k);
         for (self.fast_m2) |k| self.driver.destroyKernel(k);
         for (self.gemm_m8) |k| self.driver.destroyKernel(k);
         for (self.gemm_float_m8) |k| self.driver.destroyKernel(k);
@@ -907,11 +996,48 @@ pub const Gpu = struct {
         try self.runLocal(self.router_resident_k, 1, 16);
     }
 
-    pub fn expertBatchHybridGuQuant(self: *Gpu, experts: [*]const u8, pkt: [*]const u8, xe2_fast: bool) !void {
-        if (xe2_fast) {
-            try self.setArgs(self.moe_gu_hybrid_xe2_q8_k, .{ experts, pkt, self.act, self.act2 });
-            try self.runLocal(self.moe_gu_hybrid_xe2_q8_k, (g.routed + 1) * (g.feed_forward / 32), 256);
-            return;
+    pub const HybridCodec = enum { generic, xe2, iq3_s, iq3_xxs };
+
+    pub inline fn hybridGuCodec(gate_codec: gguf.GgmlType, up_codec: gguf.GgmlType, shared_gate_codec: gguf.GgmlType, shared_up_codec: gguf.GgmlType) HybridCodec {
+        const sh_xe2 = (shared_gate_codec == .q4_xe2 or shared_gate_codec == .q8_xe2) and
+            (shared_up_codec == .q4_xe2 or shared_up_codec == .q8_xe2);
+        if ((gate_codec == .q4_xe2 or gate_codec == .q8_xe2) and
+            (up_codec == .q4_xe2 or up_codec == .q8_xe2) and sh_xe2)
+        {
+            return .xe2;
+        }
+        const sh_q8 = (shared_gate_codec == .q8_xe2 and shared_up_codec == .q8_xe2);
+        if (gate_codec == .iq3_s and up_codec == .iq3_s and sh_q8) return .iq3_s;
+        if (gate_codec == .iq3_xxs and up_codec == .iq3_xxs and sh_q8) return .iq3_xxs;
+        return .generic;
+    }
+
+    pub inline fn hybridDnCodec(dn_codec: gguf.GgmlType, shared_dn_codec: gguf.GgmlType) HybridCodec {
+        const sh_xe2 = (shared_dn_codec == .q4_xe2 or shared_dn_codec == .q8_xe2);
+        if ((dn_codec == .q4_xe2 or dn_codec == .q8_xe2) and sh_xe2) return .xe2;
+        if (dn_codec == .iq3_s and shared_dn_codec == .q8_xe2) return .iq3_s;
+        if (dn_codec == .iq3_xxs and shared_dn_codec == .q8_xe2) return .iq3_xxs;
+        return .generic;
+    }
+
+    pub fn expertBatchHybridGuQuant(self: *Gpu, experts: [*]const u8, pkt: [*]const u8, mode: HybridCodec) !void {
+        switch (mode) {
+            .xe2 => {
+                try self.setArgs(self.moe_gu_hybrid_xe2_q8_k, .{ experts, pkt, self.act, self.act2 });
+                try self.runLocal(self.moe_gu_hybrid_xe2_q8_k, (g.routed + 1) * (g.feed_forward / 32), 256);
+                return;
+            },
+            .iq3_s => {
+                try self.setArgs(self.moe_gu_hybrid_iq3s_q8_k, .{ experts, pkt, self.act, self.grid, self.act2 });
+                try self.runLocal(self.moe_gu_hybrid_iq3s_q8_k, (g.routed + 1) * (g.feed_forward / 32), 256);
+                return;
+            },
+            .iq3_xxs => {
+                try self.setArgs(self.moe_gu_hybrid_iq3xxs_q8_k, .{ experts, pkt, self.act, self.grid, self.act2 });
+                try self.runLocal(self.moe_gu_hybrid_iq3xxs_q8_k, (g.routed + 1) * (g.feed_forward / 32), 256);
+                return;
+            },
+            .generic => {},
         }
         try self.setArgs(self.moe_gu_hybrid_k, .{ experts, pkt, self.act, self.grid, self.expert_hidden });
         try self.runLocal(self.moe_gu_hybrid_k, (g.routed + 1) * g.feed_forward / 8, 128);
@@ -919,21 +1045,32 @@ pub const Gpu = struct {
         try self.runLocal(self.quant, std.math.divCeil(usize, (g.routed + 1) * g.feed_forward / 32, 4) catch unreachable, 64);
     }
 
-    pub fn expertBatchHybridDnMerge(self: *Gpu, experts: [*]const u8, pkt: [*]const u8, residual: [*]u8, inject: [*]const u8, xe2_fast: bool) !void {
-        if (xe2_fast) {
-            try self.setArgs(self.moe_dn_hybrid_xe2_k, .{ experts, pkt, self.act2, self.expert_out });
-            try self.runLocal(self.moe_dn_hybrid_xe2_k, (g.routed + 1) * g.hidden / 8, 128);
-        } else {
-            try self.setArgs(self.moe_dn_hybrid_k, .{ experts, pkt, self.act2, self.grid, self.expert_out });
-            try self.runLocal(self.moe_dn_hybrid_k, (g.routed + 1) * g.hidden / 8, 128);
+    pub fn expertBatchHybridDnMerge(self: *Gpu, experts: [*]const u8, pkt: [*]const u8, residual: [*]u8, inject: [*]const u8, mode: HybridCodec) !void {
+        switch (mode) {
+            .xe2 => {
+                try self.setArgs(self.moe_dn_hybrid_xe2_k, .{ experts, pkt, self.act2, self.expert_out });
+                try self.runLocal(self.moe_dn_hybrid_xe2_k, (g.routed + 1) * g.hidden / 8, 128);
+            },
+            .iq3_s => {
+                try self.setArgs(self.moe_dn_hybrid_iq3s_k, .{ experts, pkt, self.act2, self.grid, self.expert_out });
+                try self.runLocal(self.moe_dn_hybrid_iq3s_k, (g.routed + 1) * g.hidden / 8, 128);
+            },
+            .iq3_xxs => {
+                try self.setArgs(self.moe_dn_hybrid_iq3xxs_k, .{ experts, pkt, self.act2, self.grid, self.expert_out });
+                try self.runLocal(self.moe_dn_hybrid_iq3xxs_k, (g.routed + 1) * g.hidden / 8, 128);
+            },
+            .generic => {
+                try self.setArgs(self.moe_dn_hybrid_k, .{ experts, pkt, self.act2, self.grid, self.expert_out });
+                try self.runLocal(self.moe_dn_hybrid_k, (g.routed + 1) * g.hidden / 8, 128);
+            },
         }
         try self.setArgs(self.moe_merge_scatter_hybrid_k, .{ self.expert_out, pkt, residual, inject });
         try self.run(self.moe_merge_scatter_hybrid_k, g.hidden / wg);
     }
 
-    pub fn expertBatchHybridScatter(self: *Gpu, experts: [*]const u8, pkt: [*]const u8, residual: [*]u8, inject: [*]const u8, xe2_fast: bool) !void {
-        try self.expertBatchHybridGuQuant(experts, pkt, xe2_fast);
-        try self.expertBatchHybridDnMerge(experts, pkt, residual, inject, xe2_fast);
+    pub fn expertBatchHybridScatter(self: *Gpu, experts: [*]const u8, pkt: [*]const u8, residual: [*]u8, inject: [*]const u8, gu_mode: HybridCodec, dn_mode: HybridCodec) !void {
+        try self.expertBatchHybridGuQuant(experts, pkt, gu_mode);
+        try self.expertBatchHybridDnMerge(experts, pkt, residual, inject, dn_mode);
     }
 
     pub fn expertBatchIndexed(self: *Gpu, table: [*]const u8, sel_ids: [*]const u8, sel_w: [*]const u8, y: [*]u8) !void {
@@ -1164,7 +1301,91 @@ pub const Gpu = struct {
         try self.runLocal(self.router_k, m, 16);
     }
 
-    pub fn moeBatchQ4Xe2(
+    pub fn routerTop8VerifyMailbox(
+        self: *Gpu,
+        logits: [*]const u8,
+        shared: [*]const u8,
+        act_xq: [*]const u8,
+        host_mb: [*]u8,
+        host_act: [*]u8,
+        xq_u32_cnt: u32,
+        expected_seq: u32,
+        m: usize,
+    ) !void {
+        try self.setArgs(self.router_verify_mb_k, .{ logits, shared, act_xq, host_mb, host_act, xq_u32_cnt, expected_seq });
+        try self.runLocal(self.router_verify_mb_k, 1, m * 16);
+    }
+
+    pub inline fn supportsBatchMoe(gate_codec: gguf.GgmlType, up_codec: gguf.GgmlType, dn_codec: gguf.GgmlType) bool {
+        const g_ok = (gate_codec == .q4_xe2 or gate_codec == .iq3_s or gate_codec == .iq3_xxs);
+        const u_ok = (up_codec == .q4_xe2 or up_codec == .iq3_s or up_codec == .iq3_xxs);
+        const dn_ok = (dn_codec == .q4_xe2 or dn_codec == .iq3_s or dn_codec == .iq3_xxs);
+        return g_ok and u_ok and dn_ok;
+    }
+
+    pub fn moeBatchSmallM(
+        self: *Gpu,
+        experts: [*]const u8,
+        xq: [*]const u8,
+        tok_ids: [*]const u8,
+        tok_w: [*]const u8,
+        tasks: [*]const u8,
+        n_tiles: usize,
+        m_tok: usize,
+        hq: [*]u8,
+        batch_out: [*]u8,
+        gate_codec: gguf.GgmlType,
+        up_codec: gguf.GgmlType,
+        dn_codec: gguf.GgmlType,
+    ) !void {
+        if (n_tiles == 0) return;
+        if (gate_codec == up_codec) {
+            switch (gate_codec) {
+                .q4_xe2 => {
+                    const kgu = self.moe_gu_m8_batch_q8_k.?;
+                    try self.setArgs(kgu, .{ experts, xq, tok_ids, tasks, hq });
+                    try self.runLocal2D(kgu, g.feed_forward / 32, n_tiles, 256);
+                },
+                .iq3_s => {
+                    const kgu = self.moe_gu_iq3s_m8_batch_q8_k.?;
+                    try self.setArgs(kgu, .{ experts, xq, self.grid, tok_ids, tasks, hq });
+                    try self.runLocal2D(kgu, g.feed_forward / 32, n_tiles, 256);
+                },
+                .iq3_xxs => {
+                    const kgu = self.moe_gu_iq3xxs_m8_batch_q8_k.?;
+                    try self.setArgs(kgu, .{ experts, xq, self.grid, tok_ids, tasks, hq });
+                    try self.runLocal2D(kgu, g.feed_forward / 32, n_tiles, 256);
+                },
+                else => unreachable,
+            }
+        } else {
+            const kgu = self.moe_gu_mixed_m8_batch_q8_k.?;
+            try self.setArgs(kgu, .{ experts, xq, self.grid, tok_ids, tasks, hq });
+            try self.runLocal2D(kgu, g.feed_forward / 32, n_tiles, 256);
+        }
+        const nt_u32: u32 = @intCast(n_tiles);
+        const m_u32: u32 = @intCast(m_tok);
+        switch (dn_codec) {
+            .q4_xe2 => {
+                const kdn = self.moe_dn_m8_batch_k.?;
+                try self.setArgs(kdn, .{ experts, hq, tok_ids, tok_w, tasks, nt_u32, m_u32, batch_out });
+                try self.runLocal(kdn, g.hidden / 32, 256);
+            },
+            .iq3_s => {
+                const kdn = self.moe_dn_iq3s_m8_batch_k.?;
+                try self.setArgs(kdn, .{ experts, hq, self.grid, tok_ids, tok_w, tasks, nt_u32, m_u32, batch_out });
+                try self.runLocal(kdn, g.hidden / 32, 256);
+            },
+            .iq3_xxs => {
+                const kdn = self.moe_dn_iq3xxs_m8_batch_k.?;
+                try self.setArgs(kdn, .{ experts, hq, self.grid, tok_ids, tok_w, tasks, nt_u32, m_u32, batch_out });
+                try self.runLocal(kdn, g.hidden / 32, 256);
+            },
+            else => unreachable,
+        }
+    }
+
+    pub fn moeBatch(
         self: *Gpu,
         experts: [*]const u8,
         xq: [*]const u8,
@@ -1174,14 +1395,64 @@ pub const Gpu = struct {
         n_tiles: usize,
         hq: [*]u8,
         batch_out: [*]u8,
+        gate_codec: gguf.GgmlType,
+        up_codec: gguf.GgmlType,
+        dn_codec: gguf.GgmlType,
     ) !void {
         if (n_tiles == 0) return;
-        const kgu = self.moe_gu_batch_q8_k.?;
-        const kdn = self.moe_dn_batch_k.?;
-        try self.setArgs(kgu, .{ experts, xq, tok_ids, tasks, hq });
-        try self.runLocal2D(kgu, g.feed_forward / 128, n_tiles, 128);
-        try self.setArgs(kdn, .{ experts, hq, tok_ids, tok_w, tasks, batch_out });
-        try self.runLocal2D(kdn, g.hidden / 128, n_tiles, 128);
+        if (gate_codec == up_codec) {
+            switch (gate_codec) {
+                .q4_xe2 => {
+                    const kgu = self.moe_gu_batch_q8_k.?;
+                    try self.setArgs(kgu, .{ experts, xq, tok_ids, tasks, hq });
+                    try self.runLocal2D(kgu, g.feed_forward / 128, n_tiles, 128);
+                },
+                .iq3_s => {
+                    const kgu = self.moe_gu_iq3s_batch_q8_k.?;
+                    try self.setArgs(kgu, .{ experts, xq, self.grid, tok_ids, tasks, hq });
+                    try self.runLocal2D(kgu, g.feed_forward / 128, n_tiles, 128);
+                },
+                .iq3_xxs => {
+                    const kgu = self.moe_gu_iq3xxs_batch_q8_k.?;
+                    try self.setArgs(kgu, .{ experts, xq, self.grid, tok_ids, tasks, hq });
+                    try self.runLocal2D(kgu, g.feed_forward / 128, n_tiles, 128);
+                },
+                else => unreachable,
+            }
+        } else {
+            const kgu = self.moe_gu_mixed_batch_q8_k.?;
+            try self.setArgs(kgu, .{ experts, xq, self.grid, tok_ids, tasks, hq });
+            try self.runLocal2D(kgu, g.feed_forward / 128, n_tiles, 128);
+        }
+        switch (dn_codec) {
+            .q4_xe2 => {
+                const kdn = self.moe_dn_batch_k.?;
+                try self.setArgs(kdn, .{ experts, hq, tok_ids, tok_w, tasks, batch_out });
+                try self.runLocal2D(kdn, g.hidden / 128, n_tiles, 128);
+            },
+            .iq3_s => {
+                const kdn = self.moe_dn_iq3s_batch_k.?;
+                try self.setArgs(kdn, .{ experts, hq, self.grid, tok_ids, tok_w, tasks, batch_out });
+                try self.runLocal2D(kdn, g.hidden / 128, n_tiles, 128);
+            },
+            .iq3_xxs => {
+                const kdn = self.moe_dn_iq3xxs_batch_k.?;
+                try self.setArgs(kdn, .{ experts, hq, self.grid, tok_ids, tok_w, tasks, batch_out });
+                try self.runLocal2D(kdn, g.hidden / 128, n_tiles, 128);
+            },
+            else => unreachable,
+        }
+    }
+
+    pub fn mtpRmsNorm(self: *Gpu, x: [*]const u8, w: [*]const u8, out: [*]u8, n: usize) !void {
+        try self.setArgs(self.mtp_rms_norm_k, .{ x, w, out, @as(i32, @intCast(n)) });
+        try self.runLocal(self.mtp_rms_norm_k, 1, 256);
+    }
+
+    pub fn mtpAddBroadcast(self: *Gpu, dst: [*]u8, src: [*]const u8, hidden: usize, streams: usize) !void {
+        const total = hidden * streams;
+        try self.setArgs(self.mtp_add_broadcast_k, .{ dst, src, @as(i32, @intCast(hidden)), @as(i32, @intCast(streams)) });
+        try self.runLocal(self.mtp_add_broadcast_k, std.math.divCeil(usize, total, 256) catch unreachable, 256);
     }
 
     pub fn moeGroupedGu(self: *Gpu, expert_ptr: [*]const u8, xq: [*]const u8, tok_ids: [*]const u8, n_tok: usize, hidden_out: [*]u8, codec: gguf.GgmlType) !void {
@@ -1666,6 +1937,60 @@ pub const Gpu = struct {
         stage_stride: usize,
         stage_q_off: usize,
     ) !void {
+        const q_tile: usize = if (build_options.is_acm) 8 else 16;
+        const n_qt: usize = std.math.divCeil(usize, m, q_tile) catch unreachable;
+        // Xe2 Tiled L2-Resident FP16 Pre-Decode FlashAttention (100% lossless!):
+        // Amortizes CPTC decode 64x across all Q-tiles in a chunk using a 4 MiB L2-resident FP16 tile.
+        if (!build_options.is_acm and m >= 64 and m <= g.prefill_chunk and old_M > 128 + 256) {
+            if (self.sealkv_decode_tile_k != null and self.sealkv_pf_tile_k != null and self.sealkv_pf_dense_k != null) {
+                const tile_cap: usize = 4096;
+                if (self.sealkv_tile_k == null) {
+                    const tile_bytes: usize = g.kv_heads * tile_cap * g.head_dim * @sizeOf(u16);
+                    const lse_bytes: usize = g.prefill_chunk * g.q_heads * @sizeOf(f32);
+                    self.sealkv_tile_k = try self.allocDevice(tile_bytes);
+                    self.sealkv_tile_v = try self.allocDevice(tile_bytes);
+                    self.sealkv_lse_mx = try self.allocDevice(lse_bytes);
+                    self.sealkv_lse_sm = try self.allocDevice(lse_bytes);
+                }
+                const tk = self.sealkv_tile_k.?;
+                const tv = self.sealkv_tile_v.?;
+                const lmx = self.sealkv_lse_mx.?;
+                const lsm = self.sealkv_lse_sm.?;
+                const n_sealed: usize = old_M - 128;
+                var sr0: usize = 0;
+                while (sr0 < n_sealed) : (sr0 += tile_cap) {
+                    const t_rows: usize = @min(tile_cap, n_sealed - sr0);
+                    const n_blks: usize = std.math.divCeil(usize, t_rows, 16) catch unreachable;
+                    try self.setArgs(self.sealkv_decode_tile_k.?, .{
+                        kv.k_codes, kv.v_codes, kv.k_scales, kv.v_scales,
+                        kv.k_mean_u, kv.k_mean_s, kv.v_mean_u, kv.v_mean_s,
+                        self.sealkv_cb,
+                        @as(i32, @intCast(sr0)), @as(i32, @intCast(t_rows)),
+                        @as(i32, @intCast(lay.max_sealed_rows)), @as(i32, @intCast(lay.max_blocks)),
+                        @as(i32, @intCast(lay.mode.bitsK())), @as(i32, @intCast(lay.mode.bitsV())),
+                        @as(i32, @intCast(tile_cap)),
+                        tk, tv,
+                    });
+                    try self.runLocal2D(self.sealkv_decode_tile_k.?, g.kv_heads, n_blks, 256);
+                    try self.setArgs(self.sealkv_pf_tile_k.?, .{
+                        tk, tv, q,
+                        @as(i32, @intCast(t_rows)), @as(i32, @intCast(tile_cap)),
+                        @as(i32, @intCast(m)), @as(i32, if (sr0 == 0) 1 else 0),
+                        out, lmx, lsm,
+                    });
+                    try self.runLocal2D(self.sealkv_pf_tile_k.?, g.kv_heads, n_qt, 256);
+                }
+                try self.setArgs(self.sealkv_pf_dense_k.?, .{
+                    kv.sink_k, kv.sink_v, kv.ring_k, kv.ring_v,
+                    stage_k, stage_v, self.sealkv_rht,
+                    q, gate, out, lmx, lsm,
+                    @as(i32, @intCast(stage_pos0)), @as(i32, @intCast(old_M)),
+                    @as(i32, @intCast(m)), @as(i32, @intCast(stage_stride)), @as(i32, @intCast(stage_q_off)),
+                });
+                try self.runLocal2D(self.sealkv_pf_dense_k.?, g.kv_heads, n_qt, 256);
+                return;
+            }
+        }
         try self.setArgs(self.sealkv_causal_k, .{
             kv.sink_k, kv.sink_v, kv.ring_k, kv.ring_v,
             kv.k_codes, kv.v_codes, kv.k_scales, kv.v_scales,
@@ -1677,7 +2002,7 @@ pub const Gpu = struct {
             @as(i32, @intCast(lay.mode.bitsK())), @as(i32, @intCast(lay.mode.bitsV())),
             @as(i32, @intCast(m)), @as(i32, @intCast(stage_stride)), @as(i32, @intCast(stage_q_off)),
         });
-        try self.runLocal2D(self.sealkv_causal_k, g.kv_heads, std.math.divCeil(usize, m, 8) catch unreachable, 256);
+        try self.runLocal2D(self.sealkv_causal_k, g.kv_heads, n_qt, 256);
     }
 
     pub fn sealkvVerifySplitK(
@@ -1699,7 +2024,8 @@ pub const Gpu = struct {
         const total = stage_pos0 + m;
         const target_sk: usize = if (total >= 16384) 64 else if (total >= 2048) 32 else if (total >= 256) 16 else 4;
         const split_k: usize = @max(@as(usize, 1), @min(max_sk, target_sk));
-        try self.setArgs(self.sealkv_verify_k, .{
+        const vk = if (m <= 4) (self.sealkv_verify_m4_k orelse self.sealkv_verify_k) else self.sealkv_verify_k;
+        try self.setArgs(vk, .{
             kv.sink_k, kv.sink_v, kv.ring_k, kv.ring_v,
             kv.k_codes, kv.v_codes, kv.k_scales, kv.v_scales,
             kv.k_mean_u, kv.k_mean_s, kv.v_mean_u, kv.v_mean_s,
@@ -1711,7 +2037,7 @@ pub const Gpu = struct {
             @as(i32, @intCast(m)), @as(i32, @intCast(m)), @as(i32, @intCast(split_k)),
             self.qsa_sk_out, self.qsa_sk_peak, self.qsa_sk_mass,
         });
-        try self.runLocal2D(self.sealkv_verify_k, g.kv_heads, split_k, 256);
+        try self.runLocal2D(vk, g.kv_heads, split_k, 256);
         try self.setArgs(self.sealkv_merge_b_k, .{
             self.qsa_sk_out, self.qsa_sk_peak, self.qsa_sk_mass,
             @as(i32, @intCast(split_k)), self.sealkv_rht, gate, out, xq_out,
@@ -1782,6 +2108,12 @@ pub fn probe(out: *std.Io.Writer) !void {
     try out.print("Selected: {s}, {d} MiB VRAM, {d} XVE/EU; native kernel check OK ({d})\n", .{
         gpu.driver.deviceName(), gpu.driver.vram_total_bytes / (1024 * 1024), gpu.driver.totalEus(), y[0],
     });
+}
+
+/// Best-device VRAM in bytes via a lightweight Level Zero enumeration
+/// (see ZeDriver.probeBestVramBytes); used for model-variant selection.
+pub fn bestVramBytes() !u64 {
+    return ze.ZeDriver.probeBestVramBytes();
 }
 
 test "SG16 matrix-vector agrees with CPU weights for every checkpoint codec" {

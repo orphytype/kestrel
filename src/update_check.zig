@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const ui = @import("ui.zig");
 
 pub const releases_api_url = "https://api.github.com/repos/orphytype/kestrel/releases/latest";
 pub const releases_page_url = "https://github.com/orphytype/kestrel/releases/latest";
@@ -79,7 +80,7 @@ fn checkOnce(io: Io, current_version: []const u8) !void {
     if (!isNewerVersion(tag, current_version)) return;
 
     const url = if (obj.get("html_url")) |u| (if (u == .string and u.string.len > 0) u.string else releases_page_url) else releases_page_url;
-    std.debug.print("\nNew update available ({s}): {s}\n", .{ tag, url });
+    ui.printUpdate(tag, url);
 }
 
 test "update_check semver comparison" {

@@ -15,10 +15,12 @@ pub const sealkv = @import("sealkv.zig");
 const cpu_moe = @import("cpu_moe.zig");
 const vision_mod = @import("vision.zig");
 pub const dflash_mod = @import("dflash.zig");
+pub const mtp_mod = @import("mtp.zig");
 pub const lora_mod = @import("lora.zig");
 const direct_io = @import("direct_io.zig");
 const profiler = @import("profiler.zig");
 const context_pool = @import("context_pool.zig");
+const ui = @import("ui.zig");
 const prefill = @import("prefill.zig");
 const speculative = @import("speculative.zig");
 
@@ -81,7 +83,7 @@ const Dev = struct {
     history: [*]u8 = undefined,
 };
 
-const Qsa = struct {
+pub const Qsa = struct {
     q: Matrix,
     k: Matrix,
     v: Matrix,
@@ -163,11 +165,11 @@ pub const Layer = struct {
     cache: Cache,
 };
 
-const TensorSource = struct {
+pub const TensorSource = struct {
     prefix: []const u8,
     model: *Engine,
 
-    fn info(self: TensorSource, stem: []const u8) !gguf.TensorInfo {
+    pub fn info(self: TensorSource, stem: []const u8) !gguf.TensorInfo {
         var name: [112]u8 = undefined;
         const key = try std.fmt.bufPrint(&name, "{s}{s}", .{ self.prefix, stem });
         return self.model.file.getTensor(key) orelse {
@@ -176,7 +178,7 @@ const TensorSource = struct {
         };
     }
 
-    fn matrix(self: TensorSource, stem: []const u8, cols: usize, rows: usize) !Matrix {
+    pub fn matrix(self: TensorSource, stem: []const u8, cols: usize, rows: usize) !Matrix {
         const t = try self.info(stem);
         if (t.experts() != 1 or t.cols() != cols or t.rows() != rows or t.ggml_type == .i8)
             return error.InvalidMatrixShape;
@@ -214,7 +216,7 @@ const TensorSource = struct {
         return .{ .memory = device, .codec = @backingInt(t.ggml_type), .stride = @intCast(rb) };
     }
 
-    fn values(self: TensorSource, stem: []const u8, elements: usize) ![]const f32 {
+    pub fn values(self: TensorSource, stem: []const u8, elements: usize) ![]const f32 {
         const t = try self.info(stem);
         if (t.cols() * t.rows() * t.experts() != elements) return error.InvalidVectorShape;
         const total_bytes: usize = @intCast(t.byte_size);
@@ -234,7 +236,7 @@ const TensorSource = struct {
         return f;
     }
 
-    fn hyper(self: TensorSource, comptime stem: []const u8, comptime inject: bool) !Hc {
+    pub fn hyper(self: TensorSource, comptime stem: []const u8, comptime inject: bool) !Hc {
         const norm = try self.values(stem ++ "norm.weight", residual);
         return .{
             .norm = norm,
@@ -268,7 +270,7 @@ const TensorSource = struct {
         };
     }
 
-    fn qsa(self: TensorSource, state: usize) !Qsa {
+    pub fn qsa(self: TensorSource, state: usize) !Qsa {
         const q_norm = try self.values("attn_q_norm.weight", g.head_dim);
         const k_norm = try self.values("attn_k_norm.weight", g.head_dim);
         return .{
@@ -318,6 +320,40 @@ pub const SamplingOverrides = struct {
     cjk_guard: ?tok.CjkGuard = null,
 };
 
+const MEMORYSTATUSEX = extern struct {
+    dwLength: u32,
+    dwMemoryLoad: u32,
+    ullTotalPhys: u64,
+    ullAvailPhys: u64,
+    ullTotalPageFile: u64,
+    ullAvailPageFile: u64,
+    ullTotalVirtual: u64,
+    ullAvailVirtual: u64,
+    ullAvailExtendedVirtual: u64,
+};
+
+extern "kernel32" fn GlobalMemoryStatusEx(*MEMORYSTATUSEX) callconv(.winapi) i32;
+
+fn querySystemRamBytes() struct { total: u64, avail: u64 } {
+    var ms: MEMORYSTATUSEX = std.mem.zeroes(MEMORYSTATUSEX);
+    ms.dwLength = @sizeOf(MEMORYSTATUSEX);
+    if (GlobalMemoryStatusEx(&ms) == 0) return .{ .total = 0, .avail = 0 };
+    return .{ .total = ms.ullTotalPhys, .avail = ms.ullAvailPhys };
+}
+
+pub fn clampAutoL2RamGb(target_gb: usize, total_phys_bytes: u64, avail_phys_bytes: u64) usize {
+    if (total_phys_bytes == 0) return target_gb;
+    const gib: u64 = 1024 * 1024 * 1024;
+    const total_gb: usize = @intCast(total_phys_bytes / gib);
+    const avail_gb: usize = @intCast(avail_phys_bytes / gib);
+    // Reserve headroom for Windows, DWM, PLE cache, and active apps so L2 never swaps to pagefile.
+    const reserve_total: usize = @max(@as(usize, 4), total_gb / 4);
+    const max_from_total: usize = total_gb -| reserve_total;
+    const max_from_avail: usize = avail_gb -| 2;
+    const safe_cap: usize = @min(max_from_total, max_from_avail);
+    return @min(target_gb, safe_cap);
+}
+
 pub const VramPlan = struct {
     cap_mib: usize,
     cap_bytes: usize,
@@ -347,13 +383,16 @@ pub fn computeVramPlan(
     else
         total_mib -| @max(@as(usize, 2048), (total_mib * 8) / 100);
     const cap_bytes = cap_mib * 1024 * 1024;
+    const min_slots: usize = g.layers * g.routed;
     var eff_slots: usize = @min(requested_slots, @as(usize, max_cache_slots));
     if (est_fixed_bytes < cap_bytes) {
         const avail = cap_bytes - est_fixed_bytes;
         const max_safe = avail / @max(slot_est, 1);
-        if (eff_slots > max_safe and max_safe >= g.layers * g.routed) {
-            eff_slots = max_safe;
+        if (eff_slots > max_safe) {
+            eff_slots = @max(min_slots, max_safe);
         }
+    } else if (eff_slots > min_slots) {
+        eff_slots = min_slots;
     }
     const all_res = (eff_slots >= max_cache_slots);
     return .{
@@ -412,6 +451,7 @@ pub const Engine = struct {
     logits: []f32,
     locked_bytes: usize = 0,
     expert_slots: usize = 0,
+    max_slot_stride: usize = 0,
     all_experts_resident: bool = false,
     l1_preloaded: bool = false,
     usm: bool = false,
@@ -453,6 +493,8 @@ pub const Engine = struct {
     dflash_aux_dev: ?[*]u8 = null,
     dflash_tap_start: usize = std.math.maxInt(usize),
     dflash_k: usize = 4,
+    mtp: ?*mtp_mod.MtpHead = null,
+    mtp_k: usize = 3,
     verify_gdn_state: ?[*]u8 = null,
     verify_gdn_hist: ?[*]u8 = null,
     verify_ple_hist: ?[*]u8 = null,
@@ -475,8 +517,11 @@ pub const Engine = struct {
     verify_act_pin: ?[*]u8 = null,
 
     in_side_req: bool = false,
+    prefill_base_off: usize = 0,
+    prefill_total_new: usize = 0,
+    prefill_start_ns: i128 = 0,
     cancel_cb: ?CancelFn = null,
-    ctx_pool: [3]CtxSlot = .{ .{}, .{}, .{} },
+    ctx_pool: [6]CtxSlot = @splat(.{}),
     ctx_pool_clock: u64 = 0,
     asst_cache: [256]AsstCacheEntry = @splat(.{}),
     asst_cache_next: usize = 0,
@@ -518,11 +563,11 @@ pub const Engine = struct {
         return initEx(io, alloc, path, ple_path, context, cache_slots, pin, usm, l2_ram_gb, vram_cap_mb, reserve_dflash_mb, null, .k4v4);
     }
 
-    pub fn initEx(io: Io, alloc: Allocator, path: []const u8, ple_path: []const u8, context_opt: ?usize, cache_slots: usize, pin: bool, usm: bool, l2_ram_gb_opt: ?usize, vram_cap_mb: usize, reserve_dflash_mb: usize, gpu_index: ?usize, kv_mode: sealkv.Mode) !*Engine {
-        return initExLora(io, alloc, path, ple_path, context_opt, cache_slots, pin, usm, l2_ram_gb_opt, vram_cap_mb, reserve_dflash_mb, gpu_index, kv_mode, &.{});
+    pub fn initEx(io: Io, alloc: Allocator, path: []const u8, ple_path: []const u8, context_opt: ?usize, cache_slots: usize, pin: bool, usm: bool, l2_ram_gb_opt: ?usize, vram_cap_mb: usize, reserve_dflash_mb: usize, gpu_index: ?usize, kv_mode_opt: ?sealkv.Mode) !*Engine {
+        return initExLora(io, alloc, path, ple_path, context_opt, cache_slots, pin, usm, l2_ram_gb_opt, vram_cap_mb, reserve_dflash_mb, gpu_index, kv_mode_opt, &.{});
     }
 
-    pub fn initExLora(io: Io, alloc: Allocator, path: []const u8, ple_path: []const u8, context_opt: ?usize, cache_slots: usize, pin: bool, usm: bool, l2_ram_gb_opt: ?usize, vram_cap_mb: usize, reserve_dflash_mb: usize, gpu_index: ?usize, kv_mode: sealkv.Mode, lora_specs: []const []const u8) !*Engine {
+    pub fn initExLora(io: Io, alloc: Allocator, path: []const u8, ple_path: []const u8, context_opt: ?usize, cache_slots: usize, pin: bool, usm: bool, l2_ram_gb_opt: ?usize, vram_cap_mb: usize, reserve_dflash_mb: usize, gpu_index: ?usize, kv_mode_opt: ?sealkv.Mode, lora_specs: []const []const u8) !*Engine {
         if (cache_slots < g.layers * g.routed or cache_slots > max_cache_slots)
             return error.InvalidSettings;
         try quant.requireAvx2();
@@ -532,8 +577,7 @@ pub const Engine = struct {
         var file = try gguf.GgufFile.openHeaderOnly(io, alloc, path);
         errdefer file.close();
         try g.validateTrunk(&file);
-        const zfmt = file.getU32("zeqwen.format") orelse return error.PackedModelRequired;
-        if (zfmt != 1 and zfmt != 2 and zfmt != 3 and zfmt != 4) return error.PackedModelRequired;
+        try pack.validateOraPack(&file);
         var direct_file = try direct_io.DirectFile.open(alloc, path);
         errdefer direct_file.close();
         var shard = try gguf.GgufFile.openHeaderOnly(io, alloc, ple_path);
@@ -542,16 +586,27 @@ pub const Engine = struct {
         const ple_row_bytes: usize = @intCast(ple.info.ggml_type.rowBytes(g.ple_dim));
         var gpu_device = try gpu.Gpu.initDevice(alloc, 0, gpu_index);
         errdefer gpu_device.deinit();
-        const is_10gb_class = gpu_device.driver.vram_total_bytes >= 4 * 1024 * 1024 * 1024 and gpu_device.driver.vram_total_bytes < 11 * 1024 * 1024 * 1024;
-        const context: usize = context_opt orelse if (is_10gb_class and kv_mode != .k2v2) 131072 else 196608;
-        const l2_ram_gb: usize = l2_ram_gb_opt orelse if (is_10gb_class) 16 else 14;
+        const vram_bytes = gpu_device.driver.vram_total_bytes;
+        const is_8gb_class = vram_bytes >= 4 * 1024 * 1024 * 1024 and vram_bytes < 9 * 1024 * 1024 * 1024;
+        const is_10gb_class = vram_bytes >= 9 * 1024 * 1024 * 1024 and vram_bytes < 11 * 1024 * 1024 * 1024;
+        const kv_mode: sealkv.Mode = kv_mode_opt orelse if (is_8gb_class) .k4v2 else .k4v4;
+        const context: usize = context_opt orelse if (is_8gb_class)
+            (if (kv_mode == .k2v2) @as(usize, 131072) else @as(usize, 65536))
+        else if (is_10gb_class and kv_mode != .k2v2)
+            131072
+        else
+            196608;
+        const ram = querySystemRamBytes();
+        const raw_l2_gb: usize = l2_ram_gb_opt orelse if (is_8gb_class or is_10gb_class) 16 else 14;
+        const l2_ram_gb: usize = if (l2_ram_gb_opt != null) raw_l2_gb else clampAutoL2RamGb(raw_l2_gb, ram.total, ram.avail);
         if (context == 0 or context > g.context_limit) return error.InvalidSettings;
-        if (is_10gb_class and (context_opt == null or l2_ram_gb_opt == null)) {
-            std.debug.print("[vram-guard] 10 GB GPU detected ({d} MiB) -> auto ctx={d} ({s}), L2 RAM target={d} GiB\n", .{
-                gpu_device.driver.vram_total_bytes / (1024 * 1024), context, kv_mode.name(), l2_ram_gb,
+        if (l2_ram_gb_opt == null and l2_ram_gb < raw_l2_gb) {
+            ui.printWarn("clamped L2 RAM {d} -> {d} GiB ({d} GiB free)", .{
+                raw_l2_gb, l2_ram_gb, ram.avail / (1024 * 1024 * 1024),
             });
         }
-        const ple_cache_mib: usize = if (gpu_device.driver.vram_total_bytes >= 22 * 1024 * 1024 * 1024) 1024 else if (is_10gb_class) 384 else 512;
+        const low_ram = ram.total > 0 and ram.total <= 18 * 1024 * 1024 * 1024;
+        const ple_cache_mib: usize = if (low_ram) 256 else if (vram_bytes >= 22 * 1024 * 1024 * 1024) 1024 else if (is_8gb_class or is_10gb_class) 384 else 512;
         var ple_cache = try direct_io.PleCache.init(alloc, ple_path, ple.offset, ple_row_bytes, ple_cache_mib);
         errdefer ple_cache.deinit();
         var tokenizer = try tok.Tokenizer.init(alloc, &file);
@@ -605,11 +660,10 @@ pub const Engine = struct {
         try self.load(cache_slots, pin, l2_ram_gb, vram_cap_mb, reserve_dflash_mb);
         if (lora_set) |*ls| {
             const ldt = @as(f64, @floatFromInt(lora_t0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) * 1e-9;
-            std.debug.print("[lora] dynamically merged {d}/{d} adapter matrices in VRAM (0% runtime overhead, 0 MiB extra VRAM) in {d:.2}s\n", .{
-                ls.applied_count, ls.matrices.len, ldt,
-            });
             if (ls.applied_count == 0) {
-                std.debug.print("[lora] warning: 0 adapter matrices matched packed model tensors\n", .{});
+                ui.printWarn("LoRA: 0/{d} adapter matrices matched packed tensors", .{ls.matrices.len});
+            } else {
+                std.debug.print("  {s}✓{s} LoRA merged {d}/{d} matrices in VRAM ({d:.2}s)\n", .{ ui.a(ui.bgrn), ui.a(ui.rst), ls.applied_count, ls.matrices.len, ldt });
             }
         }
         if (self.qsa_sparse != null) {
@@ -643,6 +697,7 @@ pub const Engine = struct {
         alloc.free(self.logits);
         if (self.vision) |v| v.deinit();
         if (self.dflash) |df| df.deinit();
+        if (self.mtp) |m| m.deinit();
         if (self.verify_logits_host) |vl| alloc.free(vl);
         if (self.verify_topk_ids_pin) |p| self.device.driver.freeMem(p);
         if (self.verify_topk_vals_pin) |p| self.device.driver.freeMem(p);
@@ -777,11 +832,7 @@ pub const Engine = struct {
         if (total_vram_usize > 0) {
             self.device.cap = @min(total_vram_usize, plan.cap_bytes + 640 * 1024 * 1024);
         }
-        if (eff_cache_slots < cache_slots) {
-            std.debug.print("[vram-guard] clamped expert-slots {d} -> {d} for {d} ctx (WDDM cap {d} MiB / {d} MiB total)\n", .{
-                cache_slots, eff_cache_slots, self.qsa_rows, plan.cap_mib, total_vram_usize / (1024 * 1024),
-            });
-        }
+        // VRAM plan & L1/L2 slot breakdown are displayed cleanly in ui.printStartupCard.
         var ssm_index: usize = 0;
         var qsa_index: usize = 0;
         var largest_slot: usize = 0;
@@ -818,23 +869,10 @@ pub const Engine = struct {
         const remaining_slots = g.layers * g.experts -| self.expert_slots;
         self.all_experts_resident = (remaining_slots == 0);
         const eff_l2_gb: usize = if (self.all_experts_resident) 0 else l2_ram_gb;
+        self.max_slot_stride = largest_slot;
         self.l2_cache = try direct_io.L2ExpertCache.init(self.alloc, eff_l2_gb, largest_slot, remaining_slots, &self.device.driver);
         self.l2_ready = true;
-        const cov_pct = @as(f64, @floatFromInt(@min(g.layers * g.experts, self.expert_slots + self.l2_cache.capacity))) * 100.0 / @as(f64, @floatFromInt(g.layers * g.experts));
-        const ple_mib = self.ple_cache.data.len / (1024 * 1024);
-        if (self.all_experts_resident) {
-            std.debug.print("[direct-io] Full-VRAM resident mode: {d}/{d} experts in VRAM (0 GiB L2 RAM) | PLE cache: {d} MiB\n", .{
-                self.expert_slots, g.layers * g.experts, ple_mib,
-            });
-        } else {
-            std.debug.print("[direct-io] Exclusive L1+L2: {d} VRAM + {d} RAM ({d:.2} GiB) = {d:.1}% model in memory | PLE cache: {d} MiB\n", .{
-                self.expert_slots,
-                self.l2_cache.capacity,
-                @as(f64, @floatFromInt(self.l2_cache.pool_bytes)) / (1024 * 1024 * 1024),
-                cov_pct,
-                ple_mib,
-            });
-        }
+        // L1+L2 memory coverage and PLE cache size are shown in ui.printStartupCard.
         self.staging = try self.device.driver.allocHost(largest_slot * g.routed, 4096);
         const B = g.prefill_chunk;
         self.batch = .{
@@ -994,7 +1032,7 @@ pub const Engine = struct {
                     self.l2_cache.evictIfPresent(p.layer, p.expert);
                     if (p.evicted != std.math.maxInt(u16)) {
                         if (self.batch.host_stage[1]) |hs1| {
-                            const ev_bytes = (hs1 + @as(usize, p.stage_idx) * lc.layout.stride)[0..lc.layout.stride];
+                            const ev_bytes = (hs1 + @as(usize, p.stage_idx) * self.max_slot_stride)[0..lc.layout.stride];
                             self.l2_cache.installEvicted(p.layer, p.evicted, ev_bytes);
                         }
                     }
@@ -1096,6 +1134,11 @@ pub const Engine = struct {
                 eid += cnt;
                 burst_idx += 1;
             }
+            if ((li & 1) == 1 or li + 1 == g.layers) {
+                const dt_now = @as(f64, @floatFromInt(Io.Clock.awake.now(self.io).nanoseconds - t0.nanoseconds)) / 1e9;
+                const gb_now = @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0 * 1024.0);
+                ui.updatePreload("L1 VRAM", loaded, self.expert_slots, gb_now, if (dt_now > 0) gb_now / dt_now else 0, li);
+            }
         }
         if (loaded > 0) {
             try self.device.driver.copyBatchWait();
@@ -1103,9 +1146,7 @@ pub const Engine = struct {
             try self.device.driver.syncImm();
             const dt = @as(f64, @floatFromInt(Io.Clock.awake.now(self.io).nanoseconds - t0.nanoseconds)) / 1e9;
             const gb = @as(f64, @floatFromInt(total_bytes)) / (1024 * 1024 * 1024);
-            std.debug.print("[direct-io] Preloaded {d}/{d} L1 VRAM experts ({d:.2} GiB) in {d:.1}s ({d:.2} GiB/s)\n", .{
-                loaded, self.expert_slots, gb, dt, if (dt > 0) gb / dt else 0,
-            });
+            ui.finishPreload("L1 VRAM", loaded, self.expert_slots, gb, dt, if (dt > 0) gb / dt else 0, "");
         }
     }
 
@@ -1149,6 +1190,11 @@ pub const Engine = struct {
                 eid += cnt;
                 burst_idx += 1;
             }
+            if ((li & 1) == 1 or li + 1 == g.layers) {
+                const dt_now = @as(f64, @floatFromInt(Io.Clock.awake.now(self.io).nanoseconds - t0.nanoseconds)) / 1e9;
+                const gb_now = @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0 * 1024.0);
+                ui.updatePreload("L1 VRAM", loaded, g.layers * g.experts, gb_now, if (dt_now > 0) gb_now / dt_now else 0, li);
+            }
         }
         try self.device.driver.copyBatchWait();
         try self.syncSlotMap();
@@ -1156,9 +1202,7 @@ pub const Engine = struct {
         self.l1_preloaded = true;
         const dt = @as(f64, @floatFromInt(Io.Clock.awake.now(self.io).nanoseconds - t0.nanoseconds)) / 1e9;
         const gb = @as(f64, @floatFromInt(total_bytes)) / (1024 * 1024 * 1024);
-        std.debug.print("[direct-io] Preloaded {d}/{d} L1 VRAM experts ({d:.2} GiB) in {d:.1}s ({d:.2} GiB/s) — 100% GPU-resident\n", .{
-            loaded, g.layers * g.experts, gb, dt, if (dt > 0) gb / dt else 0,
-        });
+        ui.finishPreload("L1 VRAM", loaded, g.layers * g.experts, gb, dt, if (dt > 0) gb / dt else 0, " — 100% GPU-resident");
     }
 
     pub fn preloadL2(self: *Engine) !void {
@@ -1217,21 +1261,22 @@ pub const Engine = struct {
                 }
                 batch_n = 0;
             }
+            if ((li & 1) == 1 or li + 1 == g.layers or loaded >= cap) {
+                const dt_now = @as(f64, @floatFromInt(Io.Clock.awake.now(self.io).nanoseconds - t0.nanoseconds)) / 1e9;
+                const gb_now = @as(f64, @floatFromInt(loaded * self.l2_cache.slot_stride)) / (1024.0 * 1024.0 * 1024.0);
+                ui.updatePreload("L2 RAM ", loaded, cap, gb_now, if (dt_now > 0) gb_now / dt_now else 0, li);
+            }
             if (loaded >= cap) break;
         }
         const dt = @as(f64, @floatFromInt(Io.Clock.awake.now(self.io).nanoseconds - t0.nanoseconds)) / 1e9;
         const gb = @as(f64, @floatFromInt(loaded * self.l2_cache.slot_stride)) / (1024 * 1024 * 1024);
-        std.debug.print("[direct-io] Preloaded {d}/{d} L2 experts ({d:.2} GiB) in {d:.1}s ({d:.2} GiB/s)\n", .{
-            loaded, cap, gb, dt, if (dt > 0) gb / dt else 0,
-        });
+        ui.finishPreload("L2 RAM ", loaded, cap, gb, dt, if (dt > 0) gb / dt else 0, "");
     }
 
-    pub fn loadDflash(self: *Engine, path: []const u8) !void {
-        const df = try dflash_mod.DFlash2.load(self.io, self.alloc, &self.device, path);
-        self.dflash = df;
+    fn ensureVerifyBuffers(self: *Engine) !void {
+        if (self.verify_gdn_state != null) return;
         const f32b = @sizeOf(f32);
         const B = dflash_mod.block_size;
-        self.dflash_aux_dev = try self.device.allocDevice(dflash_mod.DFlash2.max_ctx_chunk * 5 * hidden * f32b);
         self.verify_gdn_state = try self.device.allocDevice(g.gdn_layers * nstate * f32b);
         self.verify_gdn_hist = try self.device.allocDevice(g.gdn_layers * (g.conv_kernel - 1) * g.conv_width * f32b);
         self.verify_ple_hist = try self.device.allocDevice((g.conv_kernel - 1) * g.ple_order * residual * f32b);
@@ -1256,11 +1301,38 @@ pub const Engine = struct {
         self.verify_act_pin = try self.device.driver.allocHost(B * (hidden / 32) * @sizeOf(quant.ActQ8_32Cpu), 64);
     }
 
+    pub fn loadDflash(self: *Engine, path: []const u8) !void {
+        const df = try dflash_mod.DFlash2.load(self.io, self.alloc, &self.device, path);
+        self.dflash = df;
+        self.dflash_aux_dev = try self.device.allocDevice(dflash_mod.DFlash2.max_ctx_chunk * 5 * hidden * @sizeOf(f32));
+        try self.ensureVerifyBuffers();
+    }
+
+    pub fn enableMtp(self: *Engine, k: usize) !bool {
+        if (self.mtp != null) {
+            self.mtp_k = std.math.clamp(k, 1, mtp_mod.max_k);
+            return true;
+        }
+        const owned_stage = self.load_stage == null;
+        if (owned_stage) self.load_stage = try self.device.driver.allocHost(32 * 1024 * 1024, 64);
+        defer if (owned_stage) {
+            if (self.load_stage) |p| self.device.driver.freeMem(p);
+            self.load_stage = null;
+        };
+        const m = try mtp_mod.MtpHead.init(self);
+        if (m == null) return false;
+        self.mtp = m;
+        self.mtp_k = std.math.clamp(k, 1, mtp_mod.max_k);
+        try self.ensureVerifyBuffers();
+        return true;
+    }
+
     pub fn reset(self: *Engine) !void {
         self.miss_freq = @splat(@splat(0));
         self.dprof = .{};
         self.decode_tok_counter = 0;
         if (self.dflash) |df| df.reset();
+        if (self.mtp) |m| try m.reset(&self.device, self.kv_layout);
         self.usm_ready = false;
         self.tokens.clearRetainingCapacity();
         self.sparse.clear();
@@ -1289,6 +1361,9 @@ pub const Engine = struct {
     pub const countImagePads = context_pool.countImagePads;
     pub const visionPrefixHash = context_pool.visionPrefixHash;
     pub const tryRestoreFromPool = context_pool.tryRestoreFromPool;
+    pub const hasPinnedPrefix = context_pool.hasPinnedPrefix;
+    pub const savePinnedPrefixToPool = context_pool.savePinnedPrefixToPool;
+    pub const poolUsedCount = context_pool.poolUsedCount;
 
     pub fn stats(self: *const Engine) Stats {
         var s: Stats = .{ .hits = 0, .misses = 0 };
@@ -1299,7 +1374,7 @@ pub const Engine = struct {
         return s;
     }
 
-    fn deviceVec(self: *Engine, values: []const f32) ![*]u8 {
+    pub fn deviceVec(self: *Engine, values: []const f32) ![*]u8 {
         const bytes = values.len * @sizeOf(f32);
         const ptr = try self.device.allocDevice(bytes);
         try self.device.driver.copySync(ptr, @ptrCast(values.ptr), bytes);
@@ -1756,8 +1831,8 @@ pub const Engine = struct {
                             lc.owner[slot] = missing_u16;
                             const lay = lc.layout;
                             const vram_ptr = lc.memory + @as(usize, slot) * lay.stride;
-                            const pinned_h2d = self.batch.host_stage[0].? + pend_idx * lay.stride;
-                            const pinned_d2h = self.batch.host_stage[1].? + pend_idx * lay.stride;
+                            const pinned_h2d = self.batch.host_stage[0].? + pend_idx * self.max_slot_stride;
+                            const pinned_d2h = self.batch.host_stage[1].? + pend_idx * self.max_slot_stride;
                             const h2d_src: [*]const u8 = if (self.l2_cache.peekPinned(li, eid)) |hit| blk_p: {
                                 if (hit.pinned) break :blk_p hit.ptr;
                                 @memcpy(pinned_h2d[0..lay.stride], hit.ptr[0..lay.stride]);
@@ -1798,6 +1873,10 @@ pub const Engine = struct {
                 try df.appendContextKV(self.dflash_aux_dev.?, pos, 1);
             }
         }
+        if (self.mtp) |m| {
+            try self.device.driver.copyQueued(m.last_h_dev, self.dev.x, residual * @sizeOf(f32));
+            m.has_h = true;
+        }
         self.tokens.appendAssumeCapacity(token);
     }
 
@@ -1815,7 +1894,7 @@ pub const Engine = struct {
                 const freed_slot = self.l2_cache.evictAndGetSlot(p.layer, p.expert);
                 if (p.evicted != std.math.maxInt(u16)) {
                     if (self.batch.host_stage[1]) |hs1| {
-                        const ev_bytes = (hs1 + @as(usize, p.stage_idx) * lc.layout.stride)[0..lc.layout.stride];
+                        const ev_bytes = (hs1 + @as(usize, p.stage_idx) * self.max_slot_stride)[0..lc.layout.stride];
                         self.l2_cache.installEvictedAt(p.layer, p.evicted, ev_bytes, freed_slot);
                     }
                 }
@@ -1832,14 +1911,22 @@ pub const Engine = struct {
         return c == .q4_xe2 or c == .q8_xe2;
     }
 
-    inline fn layerIsXe2MoE(layer: *const Layer) bool {
+    inline fn layerHybridGuMode(layer: *const Layer) gpu.Gpu.HybridCodec {
         const lay = layer.cache.layout;
-        return (lay.codec[0] == .q4_xe2 or lay.codec[0] == .q8_xe2) and
-            (lay.codec[1] == .q4_xe2 or lay.codec[1] == .q8_xe2) and
-            (lay.codec[2] == .q4_xe2 or lay.codec[2] == .q8_xe2) and
-            isXe2Codec(layer.shared.gate.codec) and
-            isXe2Codec(layer.shared.up.codec) and
-            isXe2Codec(layer.shared.down.codec);
+        return gpu.Gpu.hybridGuCodec(
+            lay.codec[0],
+            lay.codec[1],
+            @fromBackingInt(@intCast(layer.shared.gate.codec)),
+            @fromBackingInt(@intCast(layer.shared.up.codec)),
+        );
+    }
+
+    inline fn layerHybridDnMode(layer: *const Layer) gpu.Gpu.HybridCodec {
+        const lay = layer.cache.layout;
+        return gpu.Gpu.hybridDnCodec(
+            lay.codec[2],
+            @fromBackingInt(@intCast(layer.shared.down.codec)),
+        );
     }
 
     fn moeDeviceResident(self: *Engine, layer: *Layer, layer_index: usize, x: [*]const u8, res_x: [*]u8, inject: [*]const u8) !void {
@@ -1860,7 +1947,7 @@ pub const Engine = struct {
         }
         const info_ptr = self.layer_moe_info_dev + layer_index * @sizeOf(gpu.LayerMoEInfo);
         try self.device.routerTop8Resident(base, base + g.experts * @sizeOf(f32), info_ptr, self.dev_hybrid_experts, self.dev_route_pkt);
-        try self.device.expertBatchHybridScatter(self.dev_hybrid_experts, self.dev_route_pkt, res_x, inject, layerIsXe2MoE(layer));
+        try self.device.expertBatchHybridScatter(self.dev_hybrid_experts, self.dev_route_pkt, res_x, inject, layerHybridGuMode(layer), layerHybridDnMode(layer));
         layer.cache.hits += g.routed;
         if (p_on) self.dprof.moe_enq_ns += @intCast(tm0.durationTo(Io.Clock.awake.now(self.io)).nanoseconds);
     }
@@ -1905,7 +1992,7 @@ pub const Engine = struct {
             use_route_event,
         );
 
-        try self.device.expertBatchHybridScatter(self.dev_hybrid_experts, self.dev_route_pkt, res_x, inject, layerIsXe2MoE(layer));
+        try self.device.expertBatchHybridScatter(self.dev_hybrid_experts, self.dev_route_pkt, res_x, inject, layerHybridGuMode(layer), layerHybridDnMode(layer));
         if (self.batched_decode) {
             try self.device.driver.submitDecodeBatch(layer_index);
         }
@@ -2180,14 +2267,15 @@ pub const Engine = struct {
                 mb_ns += n.nanoseconds - t.nanoseconds;
                 t = n;
 
-                const xe2_fast = layerIsXe2MoE(layer);
-                try self.device.expertBatchHybridGuQuant(self.dev_hybrid_experts, self.dev_route_pkt, xe2_fast);
+                const gu_mode = layerHybridGuMode(layer);
+                const dn_mode = layerHybridDnMode(layer);
+                try self.device.expertBatchHybridGuQuant(self.dev_hybrid_experts, self.dev_route_pkt, gu_mode);
                 try self.device.driver.syncImm();
                 n = Io.Clock.awake.now(self.io);
                 moe_gu_ns += n.nanoseconds - t.nanoseconds;
                 t = n;
 
-                try self.device.expertBatchHybridDnMerge(self.dev_hybrid_experts, self.dev_route_pkt, self.dev.x, self.dev.inject, xe2_fast);
+                try self.device.expertBatchHybridDnMerge(self.dev_hybrid_experts, self.dev_route_pkt, self.dev.x, self.dev.inject, dn_mode);
                 try self.device.driver.syncImm();
                 n = Io.Clock.awake.now(self.io);
                 moe_dn_ns += n.nanoseconds - t.nanoseconds;

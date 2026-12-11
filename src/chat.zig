@@ -18,9 +18,22 @@ pub const Message = struct {
     exact_had_thinking: bool = true,
 };
 
+pub const ToolChoice = union(enum) {
+    auto,
+    none,
+    required,
+    function: []const u8,
+};
+
 pub const TemplateOptions = struct {
     effort: []const u8 = "high",
     preserve_thinking: bool = true,
+    tool_choice: ToolChoice = .auto,
+};
+
+pub const PromptResult = struct {
+    tokens: []u32,
+    prefix_end: usize,
 };
 
 fn push(alloc: std.mem.Allocator, out: *std.ArrayList(u32), tokenizer: *const Tokenizer, text: []const u8) !void {
@@ -44,7 +57,7 @@ fn markerOrPush(alloc: std.mem.Allocator, out: *std.ArrayList(u32), tokenizer: *
 }
 
 /// Renders one JSON tool spec line per entry matching Qwen4's official Jinja `render_tools`.
-fn pushToolsBlock(alloc: std.mem.Allocator, out: *std.ArrayList(u32), tokenizer: *const Tokenizer, tools_json: []const u8) !void {
+fn pushToolsBlock(alloc: std.mem.Allocator, out: *std.ArrayList(u32), tokenizer: *const Tokenizer, tools_json: []const u8, tool_choice: ToolChoice) !void {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, tools_json, .{}) catch null;
     defer if (parsed) |*p| p.deinit();
 
@@ -78,6 +91,16 @@ fn pushToolsBlock(alloc: std.mem.Allocator, out: *std.ArrayList(u32), tokenizer:
     try push(alloc, out, tokenizer,
         "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n");
     try markerOrPush(alloc, out, tokenizer, "</tool_call>");
+
+    switch (tool_choice) {
+        .auto, .none => {},
+        .required => try push(alloc, out, tokenizer, "\n\nYou MUST call at least one of the provided functions in your response."),
+        .function => |fname| {
+            try push(alloc, out, tokenizer, "\n\nYou MUST call the function `");
+            try push(alloc, out, tokenizer, fname);
+            try push(alloc, out, tokenizer, "` in your response.");
+        },
+    }
 }
 
 fn pushToolCallXml(alloc: std.mem.Allocator, out: *std.ArrayList(u32), tokenizer: *const Tokenizer, tc: ToolCall) !void {
@@ -173,14 +196,15 @@ fn reorderToolMessages(alloc: std.mem.Allocator, messages: []const Message) ![]M
     return ordered.toOwnedSlice(alloc);
 }
 
-/// Official Qwen4-35B-A3B chat template encoder (matching `tokenizer.chat_template` in GGUF).
-pub fn promptWithOptions(
+/// Official Qwen4-35B-A3B chat template encoder returning both token IDs and the
+/// end offset of the reusable System+Tools prefix (0 if none or < 256 tokens).
+pub fn promptWithPrefix(
     alloc: std.mem.Allocator,
     tokenizer: *const Tokenizer,
     raw_messages: []const Message,
     tools_json: ?[]const u8,
     opts: TemplateOptions,
-) ![]u32 {
+) !PromptResult {
     if (raw_messages.len == 0) return error.EmptyPrompt;
     const thinking = !std.mem.eql(u8, opts.effort, "off");
 
@@ -190,18 +214,21 @@ pub fn promptWithOptions(
     var out: std.ArrayList(u32) = .empty;
     errdefer out.deinit(alloc);
 
+    const emit_tools = (opts.tool_choice != .none) and (tools_json != null and tools_json.?.len > 2);
+
     // 1. Official Qwen4 header system block: Reasoning effort + optional # Tools
     try marker(alloc, &out, tokenizer, "<|im_start|>");
     try push(alloc, &out, tokenizer, "system\nReasoning effort is set to ");
     try push(alloc, &out, tokenizer, opts.effort);
     try push(alloc, &out, tokenizer, ".");
-    if (tools_json) |tj| {
-        if (tj.len > 2) {
-            try pushToolsBlock(alloc, &out, tokenizer, tj);
-        }
+    if (emit_tools) {
+        try pushToolsBlock(alloc, &out, tokenizer, tools_json.?, opts.tool_choice);
     }
     try marker(alloc, &out, tokenizer, "<|im_end|>");
     try push(alloc, &out, tokenizer, "\n");
+
+    var in_leading_system = true;
+    var prefix_end: usize = if (emit_tools) out.items.len else 0;
 
     // Track last user turn when preserve_thinking == false
     var last_user: isize = -1;
@@ -214,6 +241,7 @@ pub fn promptWithOptions(
     // 2. Render all conversation messages in order
     for (messages, 0..) |m, idx| {
         if (std.mem.eql(u8, m.role, "tool")) {
+            in_leading_system = false;
             try marker(alloc, &out, tokenizer, "<|im_start|>");
             try push(alloc, &out, tokenizer, "tool\n");
             for (m.image_token_counts) |n_vis| {
@@ -228,6 +256,9 @@ pub fn promptWithOptions(
             try push(alloc, &out, tokenizer, "\n");
             continue;
         }
+
+        const is_sys = std.mem.eql(u8, m.role, "developer") or std.mem.eql(u8, m.role, "system");
+        if (!is_sys) in_leading_system = false;
 
         try marker(alloc, &out, tokenizer, "<|im_start|>");
         if (std.mem.eql(u8, m.role, "assistant")) {
@@ -249,7 +280,7 @@ pub fn promptWithOptions(
                 for (m.tool_calls) |tc| try pushToolCallXml(alloc, &out, tokenizer, tc);
             }
         } else {
-            const role = if (std.mem.eql(u8, m.role, "developer") or std.mem.eql(u8, m.role, "system"))
+            const role = if (is_sys)
                 "system"
             else if (std.mem.eql(u8, m.role, "user"))
                 "user"
@@ -267,6 +298,10 @@ pub fn promptWithOptions(
         }
         try marker(alloc, &out, tokenizer, "<|im_end|>");
         try push(alloc, &out, tokenizer, "\n");
+
+        if (in_leading_system and is_sys and m.image_token_counts.len == 0) {
+            prefix_end = out.items.len;
+        }
     }
 
     // 3. Official Qwen4 generation prompt: `<|im_start|>assistant\n<think>` (or `<think></think>` when off)
@@ -276,7 +311,23 @@ pub fn promptWithOptions(
     if (!thinking) {
         try marker(alloc, &out, tokenizer, "</think>");
     }
-    return out.toOwnedSlice(alloc);
+    const final_prefix = if (prefix_end >= 256 and prefix_end < out.items.len) prefix_end else 0;
+    return .{
+        .tokens = try out.toOwnedSlice(alloc),
+        .prefix_end = final_prefix,
+    };
+}
+
+/// Official Qwen4-35B-A3B chat template encoder (matching `tokenizer.chat_template` in GGUF).
+pub fn promptWithOptions(
+    alloc: std.mem.Allocator,
+    tokenizer: *const Tokenizer,
+    raw_messages: []const Message,
+    tools_json: ?[]const u8,
+    opts: TemplateOptions,
+) ![]u32 {
+    const res = try promptWithPrefix(alloc, tokenizer, raw_messages, tools_json, opts);
+    return res.tokens;
 }
 
 pub fn promptWithToolsEffort(

@@ -5,10 +5,10 @@ const gguf = @import("gguf.zig");
 const g = @import("geometry.zig");
 const quant = @import("quant_cpu.zig");
 
-pub const pi_lora_filename = "Qwen4-35B-A3B-Pi-Agent-v2-LoRA-F16.gguf";
+pub const pi_lora_filename = "Qwen4-35B-A3B-Pi-LoRA.gguf";
 pub const pi_lora_path = "models\\" ++ pi_lora_filename;
-pub const pi_lora_url = "https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA/resolve/main/" ++ pi_lora_filename;
-pub const pi_lora_expected_bytes: u64 = 88_738_080;
+pub const pi_lora_url = "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Pi-LoRA/resolve/main/adapter.gguf";
+pub const pi_lora_expected_bytes: u64 = 205_792;
 
 pub const LoraMatrix = struct {
     target: []const u8, // Packed .kestrel tensor name (e.g. "blk.0.attn_qkv.weight")

@@ -1,4 +1,5 @@
 const std = @import("std");
+const ui = @import("ui.zig");
 const g = @import("geometry.zig");
 const ze = @import("ze_driver.zig");
 const Allocator = std.mem.Allocator;
@@ -306,7 +307,7 @@ pub const L2ExpertCache = struct {
             return self;
         }
         if (cap < target_cap) {
-            std.debug.print("[direct-io] auto-fitted L2 to Windows commit limit: {d} -> {d} slots ({d:.2} GiB)\n", .{
+            ui.printWarn("auto-fitted L2 RAM to commit limit: {d} -> {d} slots ({d:.2} GiB)", .{
                 target_cap, cap, @as(f64, @floatFromInt(self.pool_bytes)) / (1024.0 * 1024.0 * 1024.0),
             });
         }

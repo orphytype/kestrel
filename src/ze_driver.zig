@@ -289,7 +289,10 @@ pub const ZeDriver = struct {
     }
 
     pub fn initDevice(gpu_index: ?usize) !ZeDriver {
-        const dll = LoadLibraryA("ze_loader.dll") orelse return error.ZeLoaderNotFound;
+        const dll = LoadLibraryA("ze_loader.dll") orelse {
+            std.debug.print("error: ze_loader.dll not found. Install or update your Intel Arc graphics drivers.\n", .{});
+            return error.ZeLoaderNotFound;
+        };
         errdefer _ = FreeLibrary(dll);
 
         var f: ZeFnTable = undefined;
@@ -350,7 +353,10 @@ pub const ZeDriver = struct {
                 }
             }
         }
-        if (n_cand == 0) return error.NoGpuDevice;
+        if (n_cand == 0) {
+            std.debug.print("error: no Intel Level Zero GPU found. Make sure Intel Arc drivers are installed and up to date.\n", .{});
+            return error.NoGpuDevice;
+        }
 
         const chosen: Candidate = if (gpu_index) |idx| blk: {
             if (idx >= n_cand) {
@@ -548,6 +554,61 @@ pub const ZeDriver = struct {
                 idx += 1;
             }
         }
+    }
+
+    /// Returns total VRAM (bytes) of the device the default picker in
+    /// initDevice would choose: the discrete Intel GPU with the most
+    /// memory, falling back to the best integrated GPU. Lightweight wrapper
+    /// over zeInit + enumeration only (no context/queues), used by
+    /// kestrel pull to auto-select the Lite/Quality model variant.
+    pub fn probeBestVramBytes() !u64 {
+        const dll = LoadLibraryA("ze_loader.dll") orelse return error.ZeLoaderNotFound;
+        defer _ = FreeLibrary(dll);
+        var f: ZeFnTable = undefined;
+        const sinfo = @typeInfo(ZeFnTable).@"struct";
+        inline for (sinfo.field_names, sinfo.field_types) |name, T| {
+            @field(f, name) = try loadProc(T, dll, name);
+        }
+        try checkZe(f.zeInit(1));
+        var n_drv: u32 = 0;
+        try checkZe(f.zeDriverGet(&n_drv, null));
+        if (n_drv == 0) return error.NoLevelZeroDriver;
+        var drivers: [8]ZeDriverHandle = undefined;
+        n_drv = @min(n_drv, 8);
+        try checkZe(f.zeDriverGet(&n_drv, &drivers));
+        var best_vram: u64 = 0;
+        var best_discrete = false;
+        var found = false;
+        for (drivers[0..n_drv]) |drv| {
+            var n_dev: u32 = 0;
+            if (f.zeDeviceGet(drv, &n_dev, null) != .success or n_dev == 0) continue;
+            var devs: [8]ZeDeviceHandle = undefined;
+            n_dev = @min(n_dev, 8);
+            if (f.zeDeviceGet(drv, &n_dev, &devs) != .success) continue;
+            for (devs[0..n_dev]) |dev| {
+                var p: ZeDeviceProperties = .{};
+                if (f.zeDeviceGetProperties(dev, &p) != .success or p.device_type != 1 or p.vendor_id != 0x8086) continue;
+                var n_mem: u32 = 0;
+                _ = f.zeDeviceGetMemoryProperties(dev, &n_mem, null);
+                var vram: u64 = 0;
+                if (n_mem > 0) {
+                    var mprops: [4]ZeDeviceMemoryProperties = @splat(.{});
+                    n_mem = @min(n_mem, 4);
+                    if (f.zeDeviceGetMemoryProperties(dev, &n_mem, &mprops) == .success) {
+                        for (mprops[0..n_mem]) |mp| {
+                            if (mp.total_size > vram) vram = mp.total_size;
+                        }
+                    }
+                }
+                const discrete = (p.flags & ZE_DEVICE_PROPERTY_FLAG_INTEGRATED) == 0;
+                if (!found or (discrete and !best_discrete) or (discrete == best_discrete and vram > best_vram)) {
+                    best_vram = vram;
+                    best_discrete = discrete;
+                    found = true;
+                }
+            }
+        }
+        return if (found) best_vram else error.NoGpuDevice;
     }
 
     pub fn loadNativeModule(self: *ZeDriver, bin: []const u8) !ZeModuleHandle {

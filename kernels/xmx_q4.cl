@@ -704,6 +704,324 @@ XMX_SG kernel void moe_gu_q4xe2_batch_q8_sg16(
 }
 
 #ifndef KESTREL_GRF256_ONLY
+// 100%-Coalesced SG16 DP4A multi-token helpers (1 <= tc <= 4) for speculative verify (m <= 8):
+// All 16 lanes of a subgroup cooperate on ONE contiguous weight row (100% cache-line utilization),
+// decoding weights ONCE and dotting against tc (1..4) Q8 activation vectors in SLM.
+inline float4 dot_q4xe2_m4_slm(
+    global const uchar* row, __local const ActQ8_32* Xq, int x_stride,
+    int nb_blocks, int tc, int lane)
+{
+    global const uint4* qs = (global const uint4*)row;
+    global const half* sc = (global const half*)(row + nb_blocks * 16);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int b = lane; b < nb_blocks; b += 16) {
+        const uint4 q = qs[b];
+        const float ds = (float)sc[b];
+        const int w0 = (int)(q.s0 & 0x0F0F0F0Fu), w1 = (int)(q.s1 & 0x0F0F0F0Fu);
+        const int w2 = (int)(q.s2 & 0x0F0F0F0Fu), w3 = (int)(q.s3 & 0x0F0F0F0Fu);
+        const int w4 = (int)((q.s0 >> 4) & 0x0F0F0F0Fu), w5 = (int)((q.s1 >> 4) & 0x0F0F0F0Fu);
+        const int w6 = (int)((q.s2 >> 4) & 0x0F0F0F0Fu), w7 = (int)((q.s3 >> 4) & 0x0F0F0F0Fu);
+        {
+            const ActQ8_32 x = Xq[0 * x_stride + b];
+            int id = __builtin_IB_dp4a_ss(0, w0, x.q[0]);
+            id = __builtin_IB_dp4a_ss(id, w1, x.q[1]);
+            id = __builtin_IB_dp4a_ss(id, w2, x.q[2]);
+            id = __builtin_IB_dp4a_ss(id, w3, x.q[3]);
+            id = __builtin_IB_dp4a_ss(id, w4, x.q[4]);
+            id = __builtin_IB_dp4a_ss(id, w5, x.q[5]);
+            id = __builtin_IB_dp4a_ss(id, w6, x.q[6]);
+            id = __builtin_IB_dp4a_ss(id, w7, x.q[7]);
+            a0 += ds * ((float)id * x.d - 8.0f * x.s);
+        }
+        if (tc > 1) {
+            const ActQ8_32 x = Xq[1 * x_stride + b];
+            int id = __builtin_IB_dp4a_ss(0, w0, x.q[0]);
+            id = __builtin_IB_dp4a_ss(id, w1, x.q[1]);
+            id = __builtin_IB_dp4a_ss(id, w2, x.q[2]);
+            id = __builtin_IB_dp4a_ss(id, w3, x.q[3]);
+            id = __builtin_IB_dp4a_ss(id, w4, x.q[4]);
+            id = __builtin_IB_dp4a_ss(id, w5, x.q[5]);
+            id = __builtin_IB_dp4a_ss(id, w6, x.q[6]);
+            id = __builtin_IB_dp4a_ss(id, w7, x.q[7]);
+            a1 += ds * ((float)id * x.d - 8.0f * x.s);
+        }
+        if (tc > 2) {
+            const ActQ8_32 x = Xq[2 * x_stride + b];
+            int id = __builtin_IB_dp4a_ss(0, w0, x.q[0]);
+            id = __builtin_IB_dp4a_ss(id, w1, x.q[1]);
+            id = __builtin_IB_dp4a_ss(id, w2, x.q[2]);
+            id = __builtin_IB_dp4a_ss(id, w3, x.q[3]);
+            id = __builtin_IB_dp4a_ss(id, w4, x.q[4]);
+            id = __builtin_IB_dp4a_ss(id, w5, x.q[5]);
+            id = __builtin_IB_dp4a_ss(id, w6, x.q[6]);
+            id = __builtin_IB_dp4a_ss(id, w7, x.q[7]);
+            a2 += ds * ((float)id * x.d - 8.0f * x.s);
+        }
+        if (tc > 3) {
+            const ActQ8_32 x = Xq[3 * x_stride + b];
+            int id = __builtin_IB_dp4a_ss(0, w0, x.q[0]);
+            id = __builtin_IB_dp4a_ss(id, w1, x.q[1]);
+            id = __builtin_IB_dp4a_ss(id, w2, x.q[2]);
+            id = __builtin_IB_dp4a_ss(id, w3, x.q[3]);
+            id = __builtin_IB_dp4a_ss(id, w4, x.q[4]);
+            id = __builtin_IB_dp4a_ss(id, w5, x.q[5]);
+            id = __builtin_IB_dp4a_ss(id, w6, x.q[6]);
+            id = __builtin_IB_dp4a_ss(id, w7, x.q[7]);
+            a3 += ds * ((float)id * x.d - 8.0f * x.s);
+        }
+    }
+    return (float4)(
+        sub_group_reduce_add(a0),
+        (tc > 1) ? sub_group_reduce_add(a1) : 0.0f,
+        (tc > 2) ? sub_group_reduce_add(a2) : 0.0f,
+        (tc > 3) ? sub_group_reduce_add(a3) : 0.0f
+    );
+}
+
+inline float4 dot_q8xe2_m4_slm(
+    global const uchar* row, __local const ActQ8_32* Xq, int x_stride,
+    int nb_blocks, int tc, int lane)
+{
+    global const int4* qs = (global const int4*)row;
+    global const half* sc = (global const half*)(row + (ulong)nb_blocks * 32);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int b = lane; b < nb_blocks; b += 16) {
+        const int4 q0 = qs[2 * b];
+        const int4 q1 = qs[2 * b + 1];
+        const float dw = (float)sc[b];
+        {
+            const ActQ8_32 x = Xq[0 * x_stride + b];
+            int id = __builtin_IB_dp4a_ss(0, q0.s0, x.q[0]);
+            id = __builtin_IB_dp4a_ss(id, q0.s1, x.q[1]);
+            id = __builtin_IB_dp4a_ss(id, q0.s2, x.q[2]);
+            id = __builtin_IB_dp4a_ss(id, q0.s3, x.q[3]);
+            id = __builtin_IB_dp4a_ss(id, q1.s0, x.q[4]);
+            id = __builtin_IB_dp4a_ss(id, q1.s1, x.q[5]);
+            id = __builtin_IB_dp4a_ss(id, q1.s2, x.q[6]);
+            id = __builtin_IB_dp4a_ss(id, q1.s3, x.q[7]);
+            a0 += (float)id * (dw * x.d);
+        }
+        if (tc > 1) {
+            const ActQ8_32 x = Xq[1 * x_stride + b];
+            int id = __builtin_IB_dp4a_ss(0, q0.s0, x.q[0]);
+            id = __builtin_IB_dp4a_ss(id, q0.s1, x.q[1]);
+            id = __builtin_IB_dp4a_ss(id, q0.s2, x.q[2]);
+            id = __builtin_IB_dp4a_ss(id, q0.s3, x.q[3]);
+            id = __builtin_IB_dp4a_ss(id, q1.s0, x.q[4]);
+            id = __builtin_IB_dp4a_ss(id, q1.s1, x.q[5]);
+            id = __builtin_IB_dp4a_ss(id, q1.s2, x.q[6]);
+            id = __builtin_IB_dp4a_ss(id, q1.s3, x.q[7]);
+            a1 += (float)id * (dw * x.d);
+        }
+        if (tc > 2) {
+            const ActQ8_32 x = Xq[2 * x_stride + b];
+            int id = __builtin_IB_dp4a_ss(0, q0.s0, x.q[0]);
+            id = __builtin_IB_dp4a_ss(id, q0.s1, x.q[1]);
+            id = __builtin_IB_dp4a_ss(id, q0.s2, x.q[2]);
+            id = __builtin_IB_dp4a_ss(id, q0.s3, x.q[3]);
+            id = __builtin_IB_dp4a_ss(id, q1.s0, x.q[4]);
+            id = __builtin_IB_dp4a_ss(id, q1.s1, x.q[5]);
+            id = __builtin_IB_dp4a_ss(id, q1.s2, x.q[6]);
+            id = __builtin_IB_dp4a_ss(id, q1.s3, x.q[7]);
+            a2 += (float)id * (dw * x.d);
+        }
+        if (tc > 3) {
+            const ActQ8_32 x = Xq[3 * x_stride + b];
+            int id = __builtin_IB_dp4a_ss(0, q0.s0, x.q[0]);
+            id = __builtin_IB_dp4a_ss(id, q0.s1, x.q[1]);
+            id = __builtin_IB_dp4a_ss(id, q0.s2, x.q[2]);
+            id = __builtin_IB_dp4a_ss(id, q0.s3, x.q[3]);
+            id = __builtin_IB_dp4a_ss(id, q1.s0, x.q[4]);
+            id = __builtin_IB_dp4a_ss(id, q1.s1, x.q[5]);
+            id = __builtin_IB_dp4a_ss(id, q1.s2, x.q[6]);
+            id = __builtin_IB_dp4a_ss(id, q1.s3, x.q[7]);
+            a3 += (float)id * (dw * x.d);
+        }
+    }
+    return (float4)(
+        sub_group_reduce_add(a0),
+        (tc > 1) ? sub_group_reduce_add(a1) : 0.0f,
+        (tc > 2) ? sub_group_reduce_add(a2) : 0.0f,
+        (tc > 3) ? sub_group_reduce_add(a3) : 0.0f
+    );
+}
+
+inline float4 dot_iq3s_m4_slm(
+    global const uchar* row, __local const ActQ8_32* Xq, int x_stride,
+    __local const uint* gt, int nb, int tc, int lane)
+{
+    const int ib = lane >> 1, l0 = (lane & 1) * 2;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int sb = 0; sb < nb; ++sb) {
+        global const uchar* blk = row + (ulong)sb * 110;
+        const uchar scb = blk[106 + (ib >> 1)];
+        const float db = ld_f16_al(blk) * (float)(1 + 2 * ((ib & 1) ? (scb >> 4) : (scb & 15u)));
+        const uchar qh = blk[66 + ib];
+        const uint q4 = ld_u32_u16(blk + 2 + lane * 4);
+        const uint sg2 = ld_u16_al(blk + 74 + lane * 2);
+        const uchar sg0 = (uchar)(sg2 & 0xFFu), sg1 = (uchar)(sg2 >> 8);
+        const int w0 = apply_sign4_swar(gt[(q4 & 0xFFu) | (((uint)qh << (8 - 2 * l0)) & 256u)], sg0, 0);
+        const int w1 = apply_sign4_swar(gt[((q4 >> 8) & 0xFFu) | (((uint)qh << (7 - 2 * l0)) & 256u)], sg0, 4);
+        const int w2 = apply_sign4_swar(gt[((q4 >> 16) & 0xFFu) | (((uint)qh << (6 - 2 * l0)) & 256u)], sg1, 0);
+        const int w3 = apply_sign4_swar(gt[(q4 >> 24) | (((uint)qh << (5 - 2 * l0)) & 256u)], sg1, 4);
+        const int xoff = sb * 8 + ib;
+        {
+            const int xidx = 0 * x_stride + xoff;
+            int id = __builtin_IB_dp4a_ss(0, w0, Xq[xidx].q[l0 * 2 + 0]);
+            id = __builtin_IB_dp4a_ss(id, w1, Xq[xidx].q[l0 * 2 + 1]);
+            id = __builtin_IB_dp4a_ss(id, w2, Xq[xidx].q[l0 * 2 + 2]);
+            id = __builtin_IB_dp4a_ss(id, w3, Xq[xidx].q[l0 * 2 + 3]);
+            a0 += (float)id * (db * Xq[xidx].d);
+        }
+        if (tc > 1) {
+            const int xidx = 1 * x_stride + xoff;
+            int id = __builtin_IB_dp4a_ss(0, w0, Xq[xidx].q[l0 * 2 + 0]);
+            id = __builtin_IB_dp4a_ss(id, w1, Xq[xidx].q[l0 * 2 + 1]);
+            id = __builtin_IB_dp4a_ss(id, w2, Xq[xidx].q[l0 * 2 + 2]);
+            id = __builtin_IB_dp4a_ss(id, w3, Xq[xidx].q[l0 * 2 + 3]);
+            a1 += (float)id * (db * Xq[xidx].d);
+        }
+        if (tc > 2) {
+            const int xidx = 2 * x_stride + xoff;
+            int id = __builtin_IB_dp4a_ss(0, w0, Xq[xidx].q[l0 * 2 + 0]);
+            id = __builtin_IB_dp4a_ss(id, w1, Xq[xidx].q[l0 * 2 + 1]);
+            id = __builtin_IB_dp4a_ss(id, w2, Xq[xidx].q[l0 * 2 + 2]);
+            id = __builtin_IB_dp4a_ss(id, w3, Xq[xidx].q[l0 * 2 + 3]);
+            a2 += (float)id * (db * Xq[xidx].d);
+        }
+        if (tc > 3) {
+            const int xidx = 3 * x_stride + xoff;
+            int id = __builtin_IB_dp4a_ss(0, w0, Xq[xidx].q[l0 * 2 + 0]);
+            id = __builtin_IB_dp4a_ss(id, w1, Xq[xidx].q[l0 * 2 + 1]);
+            id = __builtin_IB_dp4a_ss(id, w2, Xq[xidx].q[l0 * 2 + 2]);
+            id = __builtin_IB_dp4a_ss(id, w3, Xq[xidx].q[l0 * 2 + 3]);
+            a3 += (float)id * (db * Xq[xidx].d);
+        }
+    }
+    return (float4)(
+        sub_group_reduce_add(a0),
+        (tc > 1) ? sub_group_reduce_add(a1) : 0.0f,
+        (tc > 2) ? sub_group_reduce_add(a2) : 0.0f,
+        (tc > 3) ? sub_group_reduce_add(a3) : 0.0f
+    );
+}
+
+inline float4 dot_iq3xxs_m4_slm(
+    global const uchar* row, __local const ActQ8_32* Xq, int x_stride,
+    __local const uint* gt, __local const uchar* ks, int nb, int tc, int lane)
+{
+    const int ib = lane >> 1, l0 = (lane & 1) * 2;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int sb = 0; sb < nb; ++sb) {
+        global const uchar* blk = row + (ulong)sb * 98;
+        const uint aux = ld_u32_u16(blk + 66 + ib * 4);
+        const float db = ld_f16_al(blk) * (0.5f + (float)(aux >> 28)) * 0.5f;
+        const uint q4 = ld_u32_u16(blk + 2 + lane * 4);
+        const uchar s0 = ks[(aux >> (7 * l0)) & 127u], s1 = ks[(aux >> (7 * (l0 + 1))) & 127u];
+        const int w0 = apply_sign4_swar(gt[q4 & 0xFFu], s0, 0);
+        const int w1 = apply_sign4_swar(gt[(q4 >> 8) & 0xFFu], s0, 4);
+        const int w2 = apply_sign4_swar(gt[(q4 >> 16) & 0xFFu], s1, 0);
+        const int w3 = apply_sign4_swar(gt[q4 >> 24], s1, 4);
+        const int xoff = sb * 8 + ib;
+        {
+            const int xidx = 0 * x_stride + xoff;
+            int id = __builtin_IB_dp4a_ss(0, w0, Xq[xidx].q[l0 * 2 + 0]);
+            id = __builtin_IB_dp4a_ss(id, w1, Xq[xidx].q[l0 * 2 + 1]);
+            id = __builtin_IB_dp4a_ss(id, w2, Xq[xidx].q[l0 * 2 + 2]);
+            id = __builtin_IB_dp4a_ss(id, w3, Xq[xidx].q[l0 * 2 + 3]);
+            a0 += (float)id * (db * Xq[xidx].d);
+        }
+        if (tc > 1) {
+            const int xidx = 1 * x_stride + xoff;
+            int id = __builtin_IB_dp4a_ss(0, w0, Xq[xidx].q[l0 * 2 + 0]);
+            id = __builtin_IB_dp4a_ss(id, w1, Xq[xidx].q[l0 * 2 + 1]);
+            id = __builtin_IB_dp4a_ss(id, w2, Xq[xidx].q[l0 * 2 + 2]);
+            id = __builtin_IB_dp4a_ss(id, w3, Xq[xidx].q[l0 * 2 + 3]);
+            a1 += (float)id * (db * Xq[xidx].d);
+        }
+        if (tc > 2) {
+            const int xidx = 2 * x_stride + xoff;
+            int id = __builtin_IB_dp4a_ss(0, w0, Xq[xidx].q[l0 * 2 + 0]);
+            id = __builtin_IB_dp4a_ss(id, w1, Xq[xidx].q[l0 * 2 + 1]);
+            id = __builtin_IB_dp4a_ss(id, w2, Xq[xidx].q[l0 * 2 + 2]);
+            id = __builtin_IB_dp4a_ss(id, w3, Xq[xidx].q[l0 * 2 + 3]);
+            a2 += (float)id * (db * Xq[xidx].d);
+        }
+        if (tc > 3) {
+            const int xidx = 3 * x_stride + xoff;
+            int id = __builtin_IB_dp4a_ss(0, w0, Xq[xidx].q[l0 * 2 + 0]);
+            id = __builtin_IB_dp4a_ss(id, w1, Xq[xidx].q[l0 * 2 + 1]);
+            id = __builtin_IB_dp4a_ss(id, w2, Xq[xidx].q[l0 * 2 + 2]);
+            id = __builtin_IB_dp4a_ss(id, w3, Xq[xidx].q[l0 * 2 + 3]);
+            a3 += (float)id * (db * Xq[xidx].d);
+        }
+    }
+    return (float4)(
+        sub_group_reduce_add(a0),
+        (tc > 1) ? sub_group_reduce_add(a1) : 0.0f,
+        (tc > 2) ? sub_group_reduce_add(a2) : 0.0f,
+        (tc > 3) ? sub_group_reduce_add(a3) : 0.0f
+    );
+}
+
+// 100%-Coalesced SG16 DP4A Batched + Fused-Q8 MoE Gate+Up kernel for speculative verify (t_cnt <= 8):
+// Grid: (16, n_tiles), local = 256 (16 subgroups of 16 lanes; 2 rows/sg = 32 rows/WG = 1 ActQ8_32 block).
+SG16 kernel void moe_gu_q4xe2_m8_batch_q8_sg16(
+    global const Expert* experts,
+    global const ActQ8_32* Xq,
+    global const int* tok_ids,
+    global const uint4* tasks,
+    global ActQ8_32* Hq)
+{
+    __local ActQ8_32 x_slm[256]; // 4 tokens * 64 blocks = 10.24 KiB
+    __local float h_slm[4][32];
+    __local int tids_slm[8];
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4, lane = lid & 15;
+    const int blk = (int)get_group_id(0);
+    const int r0 = blk * 32 + sg;
+    const int r1 = r0 + 16;
+    const uint4 tk = tasks[get_group_id(1)];
+    const int t_cnt = min(8, (int)tk.z);
+    if (lid < t_cnt) tids_slm[lid] = tok_ids[tk.y + (uint)lid];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const Expert e = experts[tk.x];
+    global const uchar* wg0 = (global const uchar*)e.gate.address + (ulong)r0 * e.gate.stride;
+    global const uchar* wu0 = (global const uchar*)e.up.address + (ulong)r0 * e.up.stride;
+    global const uchar* wg1 = (global const uchar*)e.gate.address + (ulong)r1 * e.gate.stride;
+    global const uchar* wu1 = (global const uchar*)e.up.address + (ulong)r1 * e.up.stride;
+
+    for (int t0 = 0; t0 < t_cnt; t0 += 4) {
+        const int tc = min(4, t_cnt - t0);
+        if (lid < tc * 64) {
+            x_slm[lid] = Xq[(ulong)tids_slm[t0 + (lid >> 6)] * 64 + (lid & 63)];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const bool is_q8 = (e.gate.codec == 9u);
+        const float4 g0 = is_q8 ? dot_q8xe2_m4_slm(wg0, x_slm, 64, 64, tc, lane) : dot_q4xe2_m4_slm(wg0, x_slm, 64, 64, tc, lane);
+        const float4 u0 = is_q8 ? dot_q8xe2_m4_slm(wu0, x_slm, 64, 64, tc, lane) : dot_q4xe2_m4_slm(wu0, x_slm, 64, 64, tc, lane);
+        const float4 g1 = is_q8 ? dot_q8xe2_m4_slm(wg1, x_slm, 64, 64, tc, lane) : dot_q4xe2_m4_slm(wg1, x_slm, 64, 64, tc, lane);
+        const float4 u1 = is_q8 ? dot_q8xe2_m4_slm(wu1, x_slm, 64, 64, tc, lane) : dot_q4xe2_m4_slm(wu1, x_slm, 64, 64, tc, lane);
+
+        if (lane == 0) {
+            const float4 o0 = g0 * u0 / (1.0f + exp(-g0));
+            const float4 o1 = g1 * u1 / (1.0f + exp(-g1));
+            h_slm[0][sg] = o0.s0; h_slm[0][sg + 16] = o1.s0;
+            if (tc > 1) { h_slm[1][sg] = o0.s1; h_slm[1][sg + 16] = o1.s1; }
+            if (tc > 2) { h_slm[2][sg] = o0.s2; h_slm[2][sg + 16] = o1.s2; }
+            if (tc > 3) { h_slm[3][sg] = o0.s3; h_slm[3][sg + 16] = o1.s3; }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (sg < tc) {
+            quant32_from_slm(&h_slm[sg][0], Hq + (ulong)(tk.w + (uint)(t0 + sg)) * 16 + (ulong)blk, lane);
+        }
+        if (t0 + 4 < t_cnt) barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
 // Batched MoE Down XMX kernel: processes ALL experts in a burst (or all resident experts) in ONE launch
 // using native Xe2 / Alchemist hardware FP32 atomic_fetch_add!
 XMX_SG kernel void moe_dn_q4xe2_batch_sg16(
@@ -797,4 +1115,84 @@ XMX_SG kernel void moe_dn_q4xe2_batch_sg16(
     if (t_cnt3 > 0) ATOM_D8(24, t_cnt3, acc3)
     #undef ATOM_D8
 }
+
+// 100%-Coalesced SG16 DP4A Batched MoE Down kernel for speculative verify (t_cnt <= 8):
+// Grid: (64, n_tiles), local = 256 (16 subgroups of 16 lanes; 2 output rows/sg = 32 rows/WG).
+SG16 kernel void moe_dn_q4xe2_m8_batch_sg16(
+    global const Expert* experts,
+    global const ActQ8_32* Hq,
+    global const int* tok_ids,
+    global const float* tok_weights,
+    global const uint4* tasks,
+    uint n_tiles,
+    uint m_tok,
+    global float* batch_out)
+{
+    __local ActQ8_32 h_slm[64]; // 4 tokens * 16 blocks = 2.56 KiB
+    __local int tids_slm[8];
+    __local float tw_slm[8];
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4, lane = lid & 15;
+    const int r0 = (int)get_group_id(0) * 32 + sg;
+    const int r1 = r0 + 16;
+
+    float8 a0 = (float8)(0.0f);
+    float8 a1 = (float8)(0.0f);
+
+    #define DN_ACC_TID(TID, V0, V1) { \
+        if ((TID) == 0) { a0.s0 += (V0); a1.s0 += (V1); } \
+        else if ((TID) == 1) { a0.s1 += (V0); a1.s1 += (V1); } \
+        else if ((TID) == 2) { a0.s2 += (V0); a1.s2 += (V1); } \
+        else if ((TID) == 3) { a0.s3 += (V0); a1.s3 += (V1); } \
+        else if ((TID) == 4) { a0.s4 += (V0); a1.s4 += (V1); } \
+        else if ((TID) == 5) { a0.s5 += (V0); a1.s5 += (V1); } \
+        else if ((TID) == 6) { a0.s6 += (V0); a1.s6 += (V1); } \
+        else if ((TID) == 7) { a0.s7 += (V0); a1.s7 += (V1); } \
+    }
+
+    for (uint ti = 0; ti < n_tiles; ++ti) {
+        const uint4 tk = tasks[ti];
+        const int t_cnt = min(8, (int)tk.z);
+        if (lid < t_cnt) {
+            tids_slm[lid] = tok_ids[tk.y + (uint)lid];
+            tw_slm[lid] = tok_weights[tk.y + (uint)lid];
+        }
+        const Expert e = experts[tk.x];
+        global const uchar* wd0 = (global const uchar*)e.down.address + (ulong)r0 * e.down.stride;
+        global const uchar* wd1 = (global const uchar*)e.down.address + (ulong)r1 * e.down.stride;
+
+        for (int t0 = 0; t0 < t_cnt; t0 += 4) {
+            const int tc = min(4, t_cnt - t0);
+            if (lid < tc * 16) {
+                h_slm[lid] = Hq[(ulong)(tk.w + (uint)(t0 + (lid >> 4))) * 16 + (lid & 15)];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            const bool is_q8 = (e.down.codec == 9u);
+            const float4 y0 = is_q8 ? dot_q8xe2_m4_slm(wd0, h_slm, 16, 16, tc, lane) : dot_q4xe2_m4_slm(wd0, h_slm, 16, 16, tc, lane);
+            const float4 y1 = is_q8 ? dot_q8xe2_m4_slm(wd1, h_slm, 16, 16, tc, lane) : dot_q4xe2_m4_slm(wd1, h_slm, 16, 16, tc, lane);
+
+            if (lane == 0) {
+                DN_ACC_TID(tids_slm[t0 + 0], y0.s0 * tw_slm[t0 + 0], y1.s0 * tw_slm[t0 + 0])
+                if (tc > 1) DN_ACC_TID(tids_slm[t0 + 1], y0.s1 * tw_slm[t0 + 1], y1.s1 * tw_slm[t0 + 1])
+                if (tc > 2) DN_ACC_TID(tids_slm[t0 + 2], y0.s2 * tw_slm[t0 + 2], y1.s2 * tw_slm[t0 + 2])
+                if (tc > 3) DN_ACC_TID(tids_slm[t0 + 3], y0.s3 * tw_slm[t0 + 3], y1.s3 * tw_slm[t0 + 3])
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+
+    if (lane == 0) {
+        if (0u < m_tok) { batch_out[0ul * 2048 + r0] += a0.s0; batch_out[0ul * 2048 + r1] += a1.s0; }
+        if (1u < m_tok) { batch_out[1ul * 2048 + r0] += a0.s1; batch_out[1ul * 2048 + r1] += a1.s1; }
+        if (2u < m_tok) { batch_out[2ul * 2048 + r0] += a0.s2; batch_out[2ul * 2048 + r1] += a1.s2; }
+        if (3u < m_tok) { batch_out[3ul * 2048 + r0] += a0.s3; batch_out[3ul * 2048 + r1] += a1.s3; }
+        if (4u < m_tok) { batch_out[4ul * 2048 + r0] += a0.s4; batch_out[4ul * 2048 + r1] += a1.s4; }
+        if (5u < m_tok) { batch_out[5ul * 2048 + r0] += a0.s5; batch_out[5ul * 2048 + r1] += a1.s5; }
+        if (6u < m_tok) { batch_out[6ul * 2048 + r0] += a0.s6; batch_out[6ul * 2048 + r1] += a1.s6; }
+        if (7u < m_tok) { batch_out[7ul * 2048 + r0] += a0.s7; batch_out[7ul * 2048 + r1] += a1.s7; }
+    }
+    #undef DN_ACC_TID
+}
 #endif
+

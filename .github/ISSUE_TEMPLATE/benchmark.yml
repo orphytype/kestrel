@@ -1,32 +1,34 @@
-name: Benchmark Submission
-description: Submit your Intel Arc hardware benchmark results for BENCHMARKS.md
-title: "[Benchmark] <GPU model> (<VRAM> GB) + <CPU> + <RAM> GB DDR4/DDR5"
+name: Hardware Benchmark
+description: Share your kestrel benchmark results on Intel Arc GPUs
+title: "[Benchmark] <GPU> + <CPU> + <RAM>"
 labels: ["benchmark"]
 body:
   - type: markdown
     attributes:
       value: |
-        Run `.\kestrel.exe bench` and paste the output (or the Markdown row from `BENCHMARKS.md`) below.
+        Run `.\kestrel.exe bench --mtp --full` (or `--16k` / `--32k`), then copy-paste the **Issue Title** and **Issue Body** printed at the end of the run.
   - type: textarea
-    id: output
+    id: results
     attributes:
-      label: kestrel bench output
-      description: Paste the full output or Markdown table row printed by `kestrel.exe bench`.
-      placeholder: "| Intel(R) Arc(TM) ... | ... | 32 GB | 100.0% | ... tok/s | ... tok/s | ...% | v1.0.0 |"
+      label: Benchmark Output
+      description: Paste the "Issue Body" block from `kestrel bench` below.
+      placeholder: |
+        ### System
+        - **GPU:** ...
+        - **CPU:** ...
+        - **RAM:** ...
+        - **Config:** ...
+
+        ### Results
+        | GPU | CPU | RAM | In-Memory | Prefill | Decode | L1 VRAM Hit | Version |
+        | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+        | ... |
     validations:
       required: true
-  - type: input
-    id: ram
-    attributes:
-      label: RAM type & speed (optional)
-      placeholder: "e.g. 32 GB DDR4-3200 or 32 GB DDR5-6000"
-  - type: input
-    id: driver
-    attributes:
-      label: Intel Arc driver version (optional)
-      placeholder: "e.g. 32.0.101.6651"
   - type: textarea
     id: notes
     attributes:
       label: Notes (optional)
-      description: Any extra CLI flags used, OS version, or issues encountered.
+      description: Driver version, Resizable BAR status, power limit, or anything notable.
+    validations:
+      required: false

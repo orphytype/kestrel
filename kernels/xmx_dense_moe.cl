@@ -1093,3 +1093,955 @@ XMX_SG kernel void gemm_q8xe2_xmx_m32_sg16(global const uchar* W, global const A
     }
 }
 #undef XMX_LOAD_A_FULL
+
+// Batched + Fused-Q8 MoE Gate+Up XMX super-kernel for native IQ3_S (zero re-quant bloat):
+// Task layout (uint4): x=expert_id, y=tok_off, z=t_cnt (1..32), w=hq_off (token index into Hq).
+XMX_SG kernel void moe_gu_iq3s_batch_q8_sg16(
+    global const Expert* experts,
+    global const ActQ8_32* Xq,
+    global const uchar* grid,
+    global const int* tok_ids,
+    global const uint4* tasks,
+    global ActQ8_32* Hq)
+{
+    __local ActQ8_32 x_slm[32][4];
+    __local float h_slm[32][128];
+    __local uint g3s_slm[512];
+    __local int tids_slm[32];
+    const int lid = (int)get_local_id(0);
+    const int nsg = (int)get_local_size(0) >> XMX_SG_SHIFT;
+    const int sg = lid >> XMX_SG_SHIFT, lane = lid & XMX_SG_MASK;
+    const int c = (sg << XMX_SG_SHIFT) | lane; // 0..127
+    const int r = ((int)get_group_id(0) << 7) + c;
+    const uint4 tk = tasks[get_group_id(1)];
+    const int t_cnt = (int)tk.z;
+    const int t_cnt0 = min(8, t_cnt);
+    const int t_cnt1 = clamp(t_cnt - 8, 0, 8);
+    const int t_cnt2 = clamp(t_cnt - 16, 0, 8);
+    const int t_cnt3 = clamp(t_cnt - 24, 0, 8);
+    if (lid < t_cnt) tids_slm[lid] = tok_ids[tk.y + (uint)lid];
+    global const uint* gt = (global const uint*)(grid + OFF_IQ3S);
+    g3s_slm[lid] = gt[lid];
+    g3s_slm[lid + 128] = gt[lid + 128];
+    g3s_slm[lid + 256] = gt[lid + 256];
+    g3s_slm[lid + 384] = gt[lid + 384];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const Expert e = experts[tk.x];
+    global const uchar* wg = (global const uchar*)e.gate.address + (ulong)r * e.gate.stride;
+    global const uchar* wu = (global const uchar*)e.up.address + (ulong)r * e.up.stride;
+
+    float8 ag0 = (float8)(0.0f), au0 = (float8)(0.0f);
+    float8 ag1 = (float8)(0.0f), au1 = (float8)(0.0f);
+    float8 ag2 = (float8)(0.0f), au2 = (float8)(0.0f);
+    float8 ag3 = (float8)(0.0f), au3 = (float8)(0.0f);
+
+    #define LD_BIQ_A(BASE, BI, CNT, AV, XDV) \
+        XMX_A_TYPE AV = (XMX_A_TYPE)(0); float8 XDV = (float8)(0.0f); \
+        if (0 < (CNT)) { AV.s0 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+0][BI].q))[lane]; XDV.s0 = x_slm[(BASE)+0][BI].d; } \
+        if (1 < (CNT)) { AV.s1 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+1][BI].q))[lane]; XDV.s1 = x_slm[(BASE)+1][BI].d; } \
+        if (2 < (CNT)) { AV.s2 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+2][BI].q))[lane]; XDV.s2 = x_slm[(BASE)+2][BI].d; } \
+        if (3 < (CNT)) { AV.s3 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+3][BI].q))[lane]; XDV.s3 = x_slm[(BASE)+3][BI].d; } \
+        if (4 < (CNT)) { AV.s4 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+4][BI].q))[lane]; XDV.s4 = x_slm[(BASE)+4][BI].d; } \
+        if (5 < (CNT)) { AV.s5 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+5][BI].q))[lane]; XDV.s5 = x_slm[(BASE)+5][BI].d; } \
+        if (6 < (CNT)) { AV.s6 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+6][BI].q))[lane]; XDV.s6 = x_slm[(BASE)+6][BI].d; } \
+        if (7 < (CNT)) { AV.s7 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+7][BI].q))[lane]; XDV.s7 = x_slm[(BASE)+7][BI].d; }
+
+    for (int b0 = 0; b0 < 64; b0 += 4) {
+        if (lid < (t_cnt << 2)) {
+            x_slm[lid >> 2][lid & 3] = Xq[(ulong)tids_slm[lid >> 2] * 64 + (b0 + (lid & 3))];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int bi = 0; bi < 4; ++bi) {
+            int8 bg, bu; float dg, du;
+            unpack_iq3s_b32_slm(wg, b0 + bi, g3s_slm, &bg, &dg);
+            unpack_iq3s_b32_slm(wu, b0 + bi, g3s_slm, &bu, &du);
+            LD_BIQ_A(0, bi, t_cnt0, a0, xd0)
+            ag0 += dg * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, bg, (int8)(0))) * xd0);
+            au0 += du * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, bu, (int8)(0))) * xd0);
+            if (t_cnt1 > 0) {
+                LD_BIQ_A(8, bi, t_cnt1, a1, xd1)
+                ag1 += dg * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, bg, (int8)(0))) * xd1);
+                au1 += du * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, bu, (int8)(0))) * xd1);
+            }
+            if (t_cnt2 > 0) {
+                LD_BIQ_A(16, bi, t_cnt2, a2, xd2)
+                ag2 += dg * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a2, bg, (int8)(0))) * xd2);
+                au2 += du * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a2, bu, (int8)(0))) * xd2);
+            }
+            if (t_cnt3 > 0) {
+                LD_BIQ_A(24, bi, t_cnt3, a3, xd3)
+                ag3 += dg * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a3, bg, (int8)(0))) * xd3);
+                au3 += du * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a3, bu, (int8)(0))) * xd3);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    #undef LD_BIQ_A
+
+    #define ST_SLM8_IQ(BASE, CNT, AG, AU) { \
+        const float8 o = (AG) * (AU) / (1.0f + exp(-(AG))); \
+        if (0 < (CNT)) h_slm[(BASE)+0][c] = o.s0; \
+        if (1 < (CNT)) h_slm[(BASE)+1][c] = o.s1; \
+        if (2 < (CNT)) h_slm[(BASE)+2][c] = o.s2; \
+        if (3 < (CNT)) h_slm[(BASE)+3][c] = o.s3; \
+        if (4 < (CNT)) h_slm[(BASE)+4][c] = o.s4; \
+        if (5 < (CNT)) h_slm[(BASE)+5][c] = o.s5; \
+        if (6 < (CNT)) h_slm[(BASE)+6][c] = o.s6; \
+        if (7 < (CNT)) h_slm[(BASE)+7][c] = o.s7; \
+    }
+    ST_SLM8_IQ(0,  t_cnt0, ag0, au0)
+    if (t_cnt1 > 0) ST_SLM8_IQ(8,  t_cnt1, ag1, au1)
+    if (t_cnt2 > 0) ST_SLM8_IQ(16, t_cnt2, ag2, au2)
+    if (t_cnt3 > 0) ST_SLM8_IQ(24, t_cnt3, ag3, au3)
+    #undef ST_SLM8_IQ
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int blk_base = (int)get_group_id(0) * 4;
+    const int total_blks = t_cnt * 4;
+    for (int idx = sg; idx < total_blks; idx += nsg) {
+        const int ti = idx >> 2;
+        const int bi = idx & 3;
+        quant32_from_slm_xmx(&h_slm[ti][bi * 32], Hq + (ulong)(tk.w + (uint)ti) * 16 + (ulong)(blk_base + bi), lane);
+    }
+}
+
+XMX_SG kernel void moe_dn_iq3s_batch_sg16(
+    global const Expert* experts,
+    global const ActQ8_32* Hq,
+    global const uchar* grid,
+    global const int* tok_ids,
+    global const float* tok_weights,
+    global const uint4* tasks,
+    global float* batch_out)
+{
+    __local ActQ8_32 h_slm[32][4];
+    __local uint g3s_slm[512];
+    __local int tids_slm[32];
+    __local float tw_slm[32];
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> XMX_SG_SHIFT, lane = lid & XMX_SG_MASK;
+    const int r = ((int)get_group_id(0) << 7) + (sg << XMX_SG_SHIFT) + lane;
+    const uint4 tk = tasks[get_group_id(1)];
+    const int t_cnt = (int)tk.z;
+    const int t_cnt0 = min(8, t_cnt);
+    const int t_cnt1 = clamp(t_cnt - 8, 0, 8);
+    const int t_cnt2 = clamp(t_cnt - 16, 0, 8);
+    const int t_cnt3 = clamp(t_cnt - 24, 0, 8);
+    if (lid < t_cnt) {
+        tids_slm[lid] = tok_ids[tk.y + (uint)lid];
+        tw_slm[lid] = tok_weights[tk.y + (uint)lid];
+    }
+    global const uint* gt = (global const uint*)(grid + OFF_IQ3S);
+    g3s_slm[lid] = gt[lid];
+    g3s_slm[lid + 128] = gt[lid + 128];
+    g3s_slm[lid + 256] = gt[lid + 256];
+    g3s_slm[lid + 384] = gt[lid + 384];
+    const Expert e = experts[tk.x];
+    global const uchar* wd = (global const uchar*)e.down.address + (ulong)r * e.down.stride;
+
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
+
+    #define LD_BHIQ_A(BASE, BI, CNT, AV, XDV) \
+        XMX_A_TYPE AV = (XMX_A_TYPE)(0); float8 XDV = (float8)(0.0f); \
+        if (0 < (CNT)) { AV.s0 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+0][BI].q))[lane]; XDV.s0 = h_slm[(BASE)+0][BI].d; } \
+        if (1 < (CNT)) { AV.s1 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+1][BI].q))[lane]; XDV.s1 = h_slm[(BASE)+1][BI].d; } \
+        if (2 < (CNT)) { AV.s2 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+2][BI].q))[lane]; XDV.s2 = h_slm[(BASE)+2][BI].d; } \
+        if (3 < (CNT)) { AV.s3 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+3][BI].q))[lane]; XDV.s3 = h_slm[(BASE)+3][BI].d; } \
+        if (4 < (CNT)) { AV.s4 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+4][BI].q))[lane]; XDV.s4 = h_slm[(BASE)+4][BI].d; } \
+        if (5 < (CNT)) { AV.s5 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+5][BI].q))[lane]; XDV.s5 = h_slm[(BASE)+5][BI].d; } \
+        if (6 < (CNT)) { AV.s6 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+6][BI].q))[lane]; XDV.s6 = h_slm[(BASE)+6][BI].d; } \
+        if (7 < (CNT)) { AV.s7 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+7][BI].q))[lane]; XDV.s7 = h_slm[(BASE)+7][BI].d; }
+
+    for (int b0 = 0; b0 < 16; b0 += 4) {
+        if (lid < (t_cnt << 2)) {
+            h_slm[lid >> 2][lid & 3] = Hq[(ulong)(tk.w + (uint)(lid >> 2)) * 16 + (b0 + (lid & 3))];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int bi = 0; bi < 4; ++bi) {
+            int8 bm; float dw;
+            unpack_iq3s_b32_slm(wd, b0 + bi, g3s_slm, &bm, &dw);
+            LD_BHIQ_A(0, bi, t_cnt0, a0, xd0)
+            acc0 += dw * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, bm, (int8)(0))) * xd0);
+            if (t_cnt1 > 0) {
+                LD_BHIQ_A(8, bi, t_cnt1, a1, xd1)
+                acc1 += dw * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, bm, (int8)(0))) * xd1);
+            }
+            if (t_cnt2 > 0) {
+                LD_BHIQ_A(16, bi, t_cnt2, a2, xd2)
+                acc2 += dw * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a2, bm, (int8)(0))) * xd2);
+            }
+            if (t_cnt3 > 0) {
+                LD_BHIQ_A(24, bi, t_cnt3, a3, xd3)
+                acc3 += dw * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a3, bm, (int8)(0))) * xd3);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    #undef LD_BHIQ_A
+
+    #define ATOM_IQ8(BASE, CNT, ACC) { \
+        if (0 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+0] * 2048 + r), (ACC).s0 * tw_slm[(BASE)+0], memory_order_relaxed, memory_scope_device); \
+        if (1 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+1] * 2048 + r), (ACC).s1 * tw_slm[(BASE)+1], memory_order_relaxed, memory_scope_device); \
+        if (2 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+2] * 2048 + r), (ACC).s2 * tw_slm[(BASE)+2], memory_order_relaxed, memory_scope_device); \
+        if (3 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+3] * 2048 + r), (ACC).s3 * tw_slm[(BASE)+3], memory_order_relaxed, memory_scope_device); \
+        if (4 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+4] * 2048 + r), (ACC).s4 * tw_slm[(BASE)+4], memory_order_relaxed, memory_scope_device); \
+        if (5 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+5] * 2048 + r), (ACC).s5 * tw_slm[(BASE)+5], memory_order_relaxed, memory_scope_device); \
+        if (6 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+6] * 2048 + r), (ACC).s6 * tw_slm[(BASE)+6], memory_order_relaxed, memory_scope_device); \
+        if (7 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+7] * 2048 + r), (ACC).s7 * tw_slm[(BASE)+7], memory_order_relaxed, memory_scope_device); \
+    }
+    ATOM_IQ8(0,  t_cnt0, acc0)
+    if (t_cnt1 > 0) ATOM_IQ8(8,  t_cnt1, acc1)
+    if (t_cnt2 > 0) ATOM_IQ8(16, t_cnt2, acc2)
+    if (t_cnt3 > 0) ATOM_IQ8(24, t_cnt3, acc3)
+    #undef ATOM_IQ8
+}
+
+// Batched + Fused-Q8 MoE Gate+Up XMX super-kernel for native IQ3_XXS:
+XMX_SG kernel void moe_gu_iq3xxs_batch_q8_sg16(
+    global const Expert* experts,
+    global const ActQ8_32* Xq,
+    global const uchar* grid,
+    global const int* tok_ids,
+    global const uint4* tasks,
+    global ActQ8_32* Hq)
+{
+    __local ActQ8_32 x_slm[32][4];
+    __local float h_slm[32][128];
+    __local uint g3x_slm[256];
+    __local uchar ks_slm[128];
+    __local int tids_slm[32];
+    const int lid = (int)get_local_id(0);
+    const int nsg = (int)get_local_size(0) >> XMX_SG_SHIFT;
+    const int sg = lid >> XMX_SG_SHIFT, lane = lid & XMX_SG_MASK;
+    const int c = (sg << XMX_SG_SHIFT) | lane;
+    const int r = ((int)get_group_id(0) << 7) + c;
+    const uint4 tk = tasks[get_group_id(1)];
+    const int t_cnt = (int)tk.z;
+    const int t_cnt0 = min(8, t_cnt);
+    const int t_cnt1 = clamp(t_cnt - 8, 0, 8);
+    const int t_cnt2 = clamp(t_cnt - 16, 0, 8);
+    const int t_cnt3 = clamp(t_cnt - 24, 0, 8);
+    if (lid < t_cnt) tids_slm[lid] = tok_ids[tk.y + (uint)lid];
+    global const uint* gt = (global const uint*)(grid + OFF_IQ3XXS);
+    g3x_slm[lid] = gt[lid];
+    g3x_slm[lid + 128] = gt[lid + 128];
+    ks_slm[lid] = (grid + OFF_KSIGNS)[lid];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const Expert e = experts[tk.x];
+    global const uchar* wg = (global const uchar*)e.gate.address + (ulong)r * e.gate.stride;
+    global const uchar* wu = (global const uchar*)e.up.address + (ulong)r * e.up.stride;
+
+    float8 ag0 = (float8)(0.0f), au0 = (float8)(0.0f);
+    float8 ag1 = (float8)(0.0f), au1 = (float8)(0.0f);
+    float8 ag2 = (float8)(0.0f), au2 = (float8)(0.0f);
+    float8 ag3 = (float8)(0.0f), au3 = (float8)(0.0f);
+
+    #define LD_BIQX_A(BASE, BI, CNT, AV, XDV) \
+        XMX_A_TYPE AV = (XMX_A_TYPE)(0); float8 XDV = (float8)(0.0f); \
+        if (0 < (CNT)) { AV.s0 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+0][BI].q))[lane]; XDV.s0 = x_slm[(BASE)+0][BI].d; } \
+        if (1 < (CNT)) { AV.s1 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+1][BI].q))[lane]; XDV.s1 = x_slm[(BASE)+1][BI].d; } \
+        if (2 < (CNT)) { AV.s2 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+2][BI].q))[lane]; XDV.s2 = x_slm[(BASE)+2][BI].d; } \
+        if (3 < (CNT)) { AV.s3 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+3][BI].q))[lane]; XDV.s3 = x_slm[(BASE)+3][BI].d; } \
+        if (4 < (CNT)) { AV.s4 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+4][BI].q))[lane]; XDV.s4 = x_slm[(BASE)+4][BI].d; } \
+        if (5 < (CNT)) { AV.s5 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+5][BI].q))[lane]; XDV.s5 = x_slm[(BASE)+5][BI].d; } \
+        if (6 < (CNT)) { AV.s6 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+6][BI].q))[lane]; XDV.s6 = x_slm[(BASE)+6][BI].d; } \
+        if (7 < (CNT)) { AV.s7 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+7][BI].q))[lane]; XDV.s7 = x_slm[(BASE)+7][BI].d; }
+
+    for (int b0 = 0; b0 < 64; b0 += 4) {
+        if (lid < (t_cnt << 2)) {
+            x_slm[lid >> 2][lid & 3] = Xq[(ulong)tids_slm[lid >> 2] * 64 + (b0 + (lid & 3))];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int bi = 0; bi < 4; ++bi) {
+            int8 bg, bu; float dg, du;
+            unpack_iq3xxs_b32_slm(wg, b0 + bi, g3x_slm, ks_slm, &bg, &dg);
+            unpack_iq3xxs_b32_slm(wu, b0 + bi, g3x_slm, ks_slm, &bu, &du);
+            LD_BIQX_A(0, bi, t_cnt0, a0, xd0)
+            ag0 += dg * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, bg, (int8)(0))) * xd0);
+            au0 += du * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, bu, (int8)(0))) * xd0);
+            if (t_cnt1 > 0) {
+                LD_BIQX_A(8, bi, t_cnt1, a1, xd1)
+                ag1 += dg * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, bg, (int8)(0))) * xd1);
+                au1 += du * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, bu, (int8)(0))) * xd1);
+            }
+            if (t_cnt2 > 0) {
+                LD_BIQX_A(16, bi, t_cnt2, a2, xd2)
+                ag2 += dg * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a2, bg, (int8)(0))) * xd2);
+                au2 += du * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a2, bu, (int8)(0))) * xd2);
+            }
+            if (t_cnt3 > 0) {
+                LD_BIQX_A(24, bi, t_cnt3, a3, xd3)
+                ag3 += dg * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a3, bg, (int8)(0))) * xd3);
+                au3 += du * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a3, bu, (int8)(0))) * xd3);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    #undef LD_BIQX_A
+
+    #define ST_SLM8_IQX(BASE, CNT, AG, AU) { \
+        const float8 o = (AG) * (AU) / (1.0f + exp(-(AG))); \
+        if (0 < (CNT)) h_slm[(BASE)+0][c] = o.s0; \
+        if (1 < (CNT)) h_slm[(BASE)+1][c] = o.s1; \
+        if (2 < (CNT)) h_slm[(BASE)+2][c] = o.s2; \
+        if (3 < (CNT)) h_slm[(BASE)+3][c] = o.s3; \
+        if (4 < (CNT)) h_slm[(BASE)+4][c] = o.s4; \
+        if (5 < (CNT)) h_slm[(BASE)+5][c] = o.s5; \
+        if (6 < (CNT)) h_slm[(BASE)+6][c] = o.s6; \
+        if (7 < (CNT)) h_slm[(BASE)+7][c] = o.s7; \
+    }
+    ST_SLM8_IQX(0,  t_cnt0, ag0, au0)
+    if (t_cnt1 > 0) ST_SLM8_IQX(8,  t_cnt1, ag1, au1)
+    if (t_cnt2 > 0) ST_SLM8_IQX(16, t_cnt2, ag2, au2)
+    if (t_cnt3 > 0) ST_SLM8_IQX(24, t_cnt3, ag3, au3)
+    #undef ST_SLM8_IQX
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int blk_base = (int)get_group_id(0) * 4;
+    const int total_blks = t_cnt * 4;
+    for (int idx = sg; idx < total_blks; idx += nsg) {
+        const int ti = idx >> 2;
+        const int bi = idx & 3;
+        quant32_from_slm_xmx(&h_slm[ti][bi * 32], Hq + (ulong)(tk.w + (uint)ti) * 16 + (ulong)(blk_base + bi), lane);
+    }
+}
+
+XMX_SG kernel void moe_dn_iq3xxs_batch_sg16(
+    global const Expert* experts,
+    global const ActQ8_32* Hq,
+    global const uchar* grid,
+    global const int* tok_ids,
+    global const float* tok_weights,
+    global const uint4* tasks,
+    global float* batch_out)
+{
+    __local ActQ8_32 h_slm[32][4];
+    __local uint g3x_slm[256];
+    __local uchar ks_slm[128];
+    __local int tids_slm[32];
+    __local float tw_slm[32];
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> XMX_SG_SHIFT, lane = lid & XMX_SG_MASK;
+    const int r = ((int)get_group_id(0) << 7) + (sg << XMX_SG_SHIFT) + lane;
+    const uint4 tk = tasks[get_group_id(1)];
+    const int t_cnt = (int)tk.z;
+    const int t_cnt0 = min(8, t_cnt);
+    const int t_cnt1 = clamp(t_cnt - 8, 0, 8);
+    const int t_cnt2 = clamp(t_cnt - 16, 0, 8);
+    const int t_cnt3 = clamp(t_cnt - 24, 0, 8);
+    if (lid < t_cnt) {
+        tids_slm[lid] = tok_ids[tk.y + (uint)lid];
+        tw_slm[lid] = tok_weights[tk.y + (uint)lid];
+    }
+    global const uint* gt = (global const uint*)(grid + OFF_IQ3XXS);
+    g3x_slm[lid] = gt[lid];
+    g3x_slm[lid + 128] = gt[lid + 128];
+    ks_slm[lid] = (grid + OFF_KSIGNS)[lid];
+    const Expert e = experts[tk.x];
+    global const uchar* wd = (global const uchar*)e.down.address + (ulong)r * e.down.stride;
+
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
+
+    #define LD_BHIQX_A(BASE, BI, CNT, AV, XDV) \
+        XMX_A_TYPE AV = (XMX_A_TYPE)(0); float8 XDV = (float8)(0.0f); \
+        if (0 < (CNT)) { AV.s0 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+0][BI].q))[lane]; XDV.s0 = h_slm[(BASE)+0][BI].d; } \
+        if (1 < (CNT)) { AV.s1 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+1][BI].q))[lane]; XDV.s1 = h_slm[(BASE)+1][BI].d; } \
+        if (2 < (CNT)) { AV.s2 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+2][BI].q))[lane]; XDV.s2 = h_slm[(BASE)+2][BI].d; } \
+        if (3 < (CNT)) { AV.s3 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+3][BI].q))[lane]; XDV.s3 = h_slm[(BASE)+3][BI].d; } \
+        if (4 < (CNT)) { AV.s4 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+4][BI].q))[lane]; XDV.s4 = h_slm[(BASE)+4][BI].d; } \
+        if (5 < (CNT)) { AV.s5 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+5][BI].q))[lane]; XDV.s5 = h_slm[(BASE)+5][BI].d; } \
+        if (6 < (CNT)) { AV.s6 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+6][BI].q))[lane]; XDV.s6 = h_slm[(BASE)+6][BI].d; } \
+        if (7 < (CNT)) { AV.s7 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+7][BI].q))[lane]; XDV.s7 = h_slm[(BASE)+7][BI].d; }
+
+    for (int b0 = 0; b0 < 16; b0 += 4) {
+        if (lid < (t_cnt << 2)) {
+            h_slm[lid >> 2][lid & 3] = Hq[(ulong)(tk.w + (uint)(lid >> 2)) * 16 + (b0 + (lid & 3))];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int bi = 0; bi < 4; ++bi) {
+            int8 bm; float dw;
+            unpack_iq3xxs_b32_slm(wd, b0 + bi, g3x_slm, ks_slm, &bm, &dw);
+            LD_BHIQX_A(0, bi, t_cnt0, a0, xd0)
+            acc0 += dw * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, bm, (int8)(0))) * xd0);
+            if (t_cnt1 > 0) {
+                LD_BHIQX_A(8, bi, t_cnt1, a1, xd1)
+                acc1 += dw * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, bm, (int8)(0))) * xd1);
+            }
+            if (t_cnt2 > 0) {
+                LD_BHIQX_A(16, bi, t_cnt2, a2, xd2)
+                acc2 += dw * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a2, bm, (int8)(0))) * xd2);
+            }
+            if (t_cnt3 > 0) {
+                LD_BHIQX_A(24, bi, t_cnt3, a3, xd3)
+                acc3 += dw * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a3, bm, (int8)(0))) * xd3);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    #undef LD_BHIQX_A
+
+    #define ATOM_IQX8(BASE, CNT, ACC) { \
+        if (0 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+0] * 2048 + r), (ACC).s0 * tw_slm[(BASE)+0], memory_order_relaxed, memory_scope_device); \
+        if (1 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+1] * 2048 + r), (ACC).s1 * tw_slm[(BASE)+1], memory_order_relaxed, memory_scope_device); \
+        if (2 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+2] * 2048 + r), (ACC).s2 * tw_slm[(BASE)+2], memory_order_relaxed, memory_scope_device); \
+        if (3 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+3] * 2048 + r), (ACC).s3 * tw_slm[(BASE)+3], memory_order_relaxed, memory_scope_device); \
+        if (4 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+4] * 2048 + r), (ACC).s4 * tw_slm[(BASE)+4], memory_order_relaxed, memory_scope_device); \
+        if (5 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+5] * 2048 + r), (ACC).s5 * tw_slm[(BASE)+5], memory_order_relaxed, memory_scope_device); \
+        if (6 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+6] * 2048 + r), (ACC).s6 * tw_slm[(BASE)+6], memory_order_relaxed, memory_scope_device); \
+        if (7 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+7] * 2048 + r), (ACC).s7 * tw_slm[(BASE)+7], memory_order_relaxed, memory_scope_device); \
+    }
+    ATOM_IQX8(0,  t_cnt0, acc0)
+    if (t_cnt1 > 0) ATOM_IQX8(8,  t_cnt1, acc1)
+    if (t_cnt2 > 0) ATOM_IQX8(16, t_cnt2, acc2)
+    if (t_cnt3 > 0) ATOM_IQX8(24, t_cnt3, acc3)
+    #undef ATOM_IQX8
+}
+
+// Unpack one 32-element Q4_0_XE2 block (hidden=2048 -> 64 blocks, 1024 B qs + 128 B half scales)
+// into exact signed int8 (-8..+7) for XMX i8_i8 MAD (bit-identical to unsigned nibble - 8).
+inline int q4xe2_u8_to_i8(uint w) {
+    return as_int(convert_char4(as_uchar4(w)) - (char4)(8));
+}
+
+inline void unpack_q4xe2_b32_i8(
+    global const uchar* w_row,
+    int b,
+    int8* b_out,
+    float* d_out)
+{
+    const uint4 q = ((global const uint4*)w_row)[b];
+    *d_out = (float)(((global const half*)(w_row + 1024))[b]);
+    *b_out = (int8)(
+        q4xe2_u8_to_i8(q.s0 & 0x0F0F0F0Fu), q4xe2_u8_to_i8(q.s1 & 0x0F0F0F0Fu),
+        q4xe2_u8_to_i8(q.s2 & 0x0F0F0F0Fu), q4xe2_u8_to_i8(q.s3 & 0x0F0F0F0Fu),
+        q4xe2_u8_to_i8((q.s0 >> 4) & 0x0F0F0F0Fu), q4xe2_u8_to_i8((q.s1 >> 4) & 0x0F0F0F0Fu),
+        q4xe2_u8_to_i8((q.s2 >> 4) & 0x0F0F0F0Fu), q4xe2_u8_to_i8((q.s3 >> 4) & 0x0F0F0F0Fu)
+    );
+}
+
+// Batched + Fused-Q8 MoE Gate+Up XMX super-kernel for mixed (gate_codec != up_codec) layers
+// across Q4_0_XE2 (2), IQ3_XXS (18), and IQ3_S (21) — used on Ora-3.5bpw L25..L39.
+// SLM = 24.8 KiB (fits both Xe2 B580 and ACM A770).
+XMX_SG kernel void moe_gu_mixed_batch_q8_sg16(
+    global const Expert* experts,
+    global const ActQ8_32* Xq,
+    global const uchar* grid,
+    global const int* tok_ids,
+    global const uint4* tasks,
+    global ActQ8_32* Hq)
+{
+    __local ActQ8_32 x_slm[32][4];
+    __local float h_slm[32][128];
+    __local uint g3s_slm[512];
+    __local uint g3x_slm[256];
+    __local uchar ks_slm[128];
+    __local int tids_slm[32];
+    const int lid = (int)get_local_id(0);
+    const int nsg = (int)get_local_size(0) >> XMX_SG_SHIFT;
+    const int sg = lid >> XMX_SG_SHIFT, lane = lid & XMX_SG_MASK;
+    const int c = (sg << XMX_SG_SHIFT) | lane;
+    const int r = ((int)get_group_id(0) << 7) + c;
+    const uint4 tk = tasks[get_group_id(1)];
+    const int t_cnt = (int)tk.z;
+    const int t_cnt0 = min(8, t_cnt);
+    const int t_cnt1 = clamp(t_cnt - 8, 0, 8);
+    const int t_cnt2 = clamp(t_cnt - 16, 0, 8);
+    const int t_cnt3 = clamp(t_cnt - 24, 0, 8);
+    if (lid < t_cnt) tids_slm[lid] = tok_ids[tk.y + (uint)lid];
+
+    const Expert e = experts[tk.x];
+    const uint gc = e.gate.codec;
+    const uint uc = e.up.codec;
+    if (gc == 21u || uc == 21u) {
+        global const uint* gt3s = (global const uint*)(grid + OFF_IQ3S);
+        g3s_slm[lid] = gt3s[lid];
+        g3s_slm[lid + 128] = gt3s[lid + 128];
+        g3s_slm[lid + 256] = gt3s[lid + 256];
+        g3s_slm[lid + 384] = gt3s[lid + 384];
+    }
+    if (gc == 18u || uc == 18u) {
+        global const uint* gt3x = (global const uint*)(grid + OFF_IQ3XXS);
+        g3x_slm[lid] = gt3x[lid];
+        g3x_slm[lid + 128] = gt3x[lid + 128];
+        ks_slm[lid] = (grid + OFF_KSIGNS)[lid];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    global const uchar* wg = (global const uchar*)e.gate.address + (ulong)r * e.gate.stride;
+    global const uchar* wu = (global const uchar*)e.up.address + (ulong)r * e.up.stride;
+
+    float8 ag0 = (float8)(0.0f), au0 = (float8)(0.0f);
+    float8 ag1 = (float8)(0.0f), au1 = (float8)(0.0f);
+    float8 ag2 = (float8)(0.0f), au2 = (float8)(0.0f);
+    float8 ag3 = (float8)(0.0f), au3 = (float8)(0.0f);
+
+    #define LD_BMIX_A(BASE, BI, CNT, AV, XDV) \
+        XMX_A_TYPE AV = (XMX_A_TYPE)(0); float8 XDV = (float8)(0.0f); \
+        if (0 < (CNT)) { AV.s0 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+0][BI].q))[lane]; XDV.s0 = x_slm[(BASE)+0][BI].d; } \
+        if (1 < (CNT)) { AV.s1 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+1][BI].q))[lane]; XDV.s1 = x_slm[(BASE)+1][BI].d; } \
+        if (2 < (CNT)) { AV.s2 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+2][BI].q))[lane]; XDV.s2 = x_slm[(BASE)+2][BI].d; } \
+        if (3 < (CNT)) { AV.s3 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+3][BI].q))[lane]; XDV.s3 = x_slm[(BASE)+3][BI].d; } \
+        if (4 < (CNT)) { AV.s4 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+4][BI].q))[lane]; XDV.s4 = x_slm[(BASE)+4][BI].d; } \
+        if (5 < (CNT)) { AV.s5 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+5][BI].q))[lane]; XDV.s5 = x_slm[(BASE)+5][BI].d; } \
+        if (6 < (CNT)) { AV.s6 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+6][BI].q))[lane]; XDV.s6 = x_slm[(BASE)+6][BI].d; } \
+        if (7 < (CNT)) { AV.s7 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+7][BI].q))[lane]; XDV.s7 = x_slm[(BASE)+7][BI].d; }
+
+    for (int b0 = 0; b0 < 64; b0 += 4) {
+        if (lid < (t_cnt << 2)) {
+            x_slm[lid >> 2][lid & 3] = Xq[(ulong)tids_slm[lid >> 2] * 64 + (b0 + (lid & 3))];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int bi = 0; bi < 4; ++bi) {
+            const int b = b0 + bi;
+            int8 bg, bu; float dg, du;
+            if (gc == 2u) {
+                unpack_q4xe2_b32_i8(wg, b, &bg, &dg);
+            } else if (gc == 21u) {
+                unpack_iq3s_b32_slm(wg, b, g3s_slm, &bg, &dg);
+            } else {
+                unpack_iq3xxs_b32_slm(wg, b, g3x_slm, ks_slm, &bg, &dg);
+            }
+            if (uc == 2u) {
+                unpack_q4xe2_b32_i8(wu, b, &bu, &du);
+            } else if (uc == 21u) {
+                unpack_iq3s_b32_slm(wu, b, g3s_slm, &bu, &du);
+            } else {
+                unpack_iq3xxs_b32_slm(wu, b, g3x_slm, ks_slm, &bu, &du);
+            }
+            LD_BMIX_A(0, bi, t_cnt0, a0, xd0)
+            ag0 += dg * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, bg, (int8)(0))) * xd0);
+            au0 += du * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, bu, (int8)(0))) * xd0);
+            if (t_cnt1 > 0) {
+                LD_BMIX_A(8, bi, t_cnt1, a1, xd1)
+                ag1 += dg * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, bg, (int8)(0))) * xd1);
+                au1 += du * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, bu, (int8)(0))) * xd1);
+            }
+            if (t_cnt2 > 0) {
+                LD_BMIX_A(16, bi, t_cnt2, a2, xd2)
+                ag2 += dg * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a2, bg, (int8)(0))) * xd2);
+                au2 += du * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a2, bu, (int8)(0))) * xd2);
+            }
+            if (t_cnt3 > 0) {
+                LD_BMIX_A(24, bi, t_cnt3, a3, xd3)
+                ag3 += dg * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a3, bg, (int8)(0))) * xd3);
+                au3 += du * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a3, bu, (int8)(0))) * xd3);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    #undef LD_BMIX_A
+
+    #define ST_SLM8_MIX(BASE, CNT, AG, AU) { \
+        const float8 o = (AG) * (AU) / (1.0f + exp(-(AG))); \
+        if (0 < (CNT)) h_slm[(BASE)+0][c] = o.s0; \
+        if (1 < (CNT)) h_slm[(BASE)+1][c] = o.s1; \
+        if (2 < (CNT)) h_slm[(BASE)+2][c] = o.s2; \
+        if (3 < (CNT)) h_slm[(BASE)+3][c] = o.s3; \
+        if (4 < (CNT)) h_slm[(BASE)+4][c] = o.s4; \
+        if (5 < (CNT)) h_slm[(BASE)+5][c] = o.s5; \
+        if (6 < (CNT)) h_slm[(BASE)+6][c] = o.s6; \
+        if (7 < (CNT)) h_slm[(BASE)+7][c] = o.s7; \
+    }
+    ST_SLM8_MIX(0,  t_cnt0, ag0, au0)
+    if (t_cnt1 > 0) ST_SLM8_MIX(8,  t_cnt1, ag1, au1)
+    if (t_cnt2 > 0) ST_SLM8_MIX(16, t_cnt2, ag2, au2)
+    if (t_cnt3 > 0) ST_SLM8_MIX(24, t_cnt3, ag3, au3)
+    #undef ST_SLM8_MIX
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int blk_base = (int)get_group_id(0) * 4;
+    const int total_blks = t_cnt * 4;
+    for (int idx = sg; idx < total_blks; idx += nsg) {
+        const int ti = idx >> 2;
+        const int bi = idx & 3;
+        quant32_from_slm_xmx(&h_slm[ti][bi * 32], Hq + (ulong)(tk.w + (uint)ti) * 16 + (ulong)(blk_base + bi), lane);
+    }
+}
+
+// 100%-Coalesced SG16 DP4A Batched + Fused-Q8 MoE Gate+Up & Down kernels for speculative verify (t_cnt <= 8):
+// Grid: GU (16, n_tiles, local=256), DN (64, n_tiles, local=256). 2 rows/subgroup = 32 rows/WG.
+SG16 kernel void moe_gu_iq3s_m8_batch_q8_sg16(
+    global const Expert* experts,
+    global const ActQ8_32* Xq,
+    global const uchar* grid,
+    global const int* tok_ids,
+    global const uint4* tasks,
+    global ActQ8_32* Hq)
+{
+    __local ActQ8_32 x_slm[256];
+    __local float h_slm[4][32];
+    __local uint g3s_slm[512];
+    __local int tids_slm[8];
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4, lane = lid & 15;
+    const int blk = (int)get_group_id(0);
+    const int r0 = blk * 32 + sg;
+    const int r1 = r0 + 16;
+    const uint4 tk = tasks[get_group_id(1)];
+    const int t_cnt = min(8, (int)tk.z);
+    if (lid < t_cnt) tids_slm[lid] = tok_ids[tk.y + (uint)lid];
+    global const uint* gt = (global const uint*)(grid + OFF_IQ3S);
+    g3s_slm[lid] = gt[lid];
+    g3s_slm[lid + 256] = gt[lid + 256];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const Expert e = experts[tk.x];
+    global const uchar* wg0 = (global const uchar*)e.gate.address + (ulong)r0 * e.gate.stride;
+    global const uchar* wu0 = (global const uchar*)e.up.address + (ulong)r0 * e.up.stride;
+    global const uchar* wg1 = (global const uchar*)e.gate.address + (ulong)r1 * e.gate.stride;
+    global const uchar* wu1 = (global const uchar*)e.up.address + (ulong)r1 * e.up.stride;
+
+    for (int t0 = 0; t0 < t_cnt; t0 += 4) {
+        const int tc = min(4, t_cnt - t0);
+        if (lid < tc * 64) {
+            x_slm[lid] = Xq[(ulong)tids_slm[t0 + (lid >> 6)] * 64 + (lid & 63)];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const bool is_q8 = (e.gate.codec == 9u);
+        const float4 g0 = is_q8 ? dot_q8xe2_m4_slm(wg0, x_slm, 64, 64, tc, lane) : dot_iq3s_m4_slm(wg0, x_slm, 64, g3s_slm, 8, tc, lane);
+        const float4 u0 = is_q8 ? dot_q8xe2_m4_slm(wu0, x_slm, 64, 64, tc, lane) : dot_iq3s_m4_slm(wu0, x_slm, 64, g3s_slm, 8, tc, lane);
+        const float4 g1 = is_q8 ? dot_q8xe2_m4_slm(wg1, x_slm, 64, 64, tc, lane) : dot_iq3s_m4_slm(wg1, x_slm, 64, g3s_slm, 8, tc, lane);
+        const float4 u1 = is_q8 ? dot_q8xe2_m4_slm(wu1, x_slm, 64, 64, tc, lane) : dot_iq3s_m4_slm(wu1, x_slm, 64, g3s_slm, 8, tc, lane);
+
+        if (lane == 0) {
+            const float4 o0 = g0 * u0 / (1.0f + exp(-g0));
+            const float4 o1 = g1 * u1 / (1.0f + exp(-g1));
+            h_slm[0][sg] = o0.s0; h_slm[0][sg + 16] = o1.s0;
+            if (tc > 1) { h_slm[1][sg] = o0.s1; h_slm[1][sg + 16] = o1.s1; }
+            if (tc > 2) { h_slm[2][sg] = o0.s2; h_slm[2][sg + 16] = o1.s2; }
+            if (tc > 3) { h_slm[3][sg] = o0.s3; h_slm[3][sg + 16] = o1.s3; }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (sg < tc) {
+            quant32_from_slm(&h_slm[sg][0], Hq + (ulong)(tk.w + (uint)(t0 + sg)) * 16 + (ulong)blk, lane);
+        }
+        if (t0 + 4 < t_cnt) barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+SG16 kernel void moe_gu_iq3xxs_m8_batch_q8_sg16(
+    global const Expert* experts,
+    global const ActQ8_32* Xq,
+    global const uchar* grid,
+    global const int* tok_ids,
+    global const uint4* tasks,
+    global ActQ8_32* Hq)
+{
+    __local ActQ8_32 x_slm[256];
+    __local float h_slm[4][32];
+    __local uint g3x_slm[256];
+    __local uchar ks_slm[128];
+    __local int tids_slm[8];
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4, lane = lid & 15;
+    const int blk = (int)get_group_id(0);
+    const int r0 = blk * 32 + sg;
+    const int r1 = r0 + 16;
+    const uint4 tk = tasks[get_group_id(1)];
+    const int t_cnt = min(8, (int)tk.z);
+    if (lid < t_cnt) tids_slm[lid] = tok_ids[tk.y + (uint)lid];
+    global const uint* gt = (global const uint*)(grid + OFF_IQ3XXS);
+    g3x_slm[lid] = gt[lid];
+    if (lid < 128) ks_slm[lid] = (grid + OFF_KSIGNS)[lid];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const Expert e = experts[tk.x];
+    global const uchar* wg0 = (global const uchar*)e.gate.address + (ulong)r0 * e.gate.stride;
+    global const uchar* wu0 = (global const uchar*)e.up.address + (ulong)r0 * e.up.stride;
+    global const uchar* wg1 = (global const uchar*)e.gate.address + (ulong)r1 * e.gate.stride;
+    global const uchar* wu1 = (global const uchar*)e.up.address + (ulong)r1 * e.up.stride;
+
+    for (int t0 = 0; t0 < t_cnt; t0 += 4) {
+        const int tc = min(4, t_cnt - t0);
+        if (lid < tc * 64) {
+            x_slm[lid] = Xq[(ulong)tids_slm[t0 + (lid >> 6)] * 64 + (lid & 63)];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const bool is_q8 = (e.gate.codec == 9u);
+        const float4 g0 = is_q8 ? dot_q8xe2_m4_slm(wg0, x_slm, 64, 64, tc, lane) : dot_iq3xxs_m4_slm(wg0, x_slm, 64, g3x_slm, ks_slm, 8, tc, lane);
+        const float4 u0 = is_q8 ? dot_q8xe2_m4_slm(wu0, x_slm, 64, 64, tc, lane) : dot_iq3xxs_m4_slm(wu0, x_slm, 64, g3x_slm, ks_slm, 8, tc, lane);
+        const float4 g1 = is_q8 ? dot_q8xe2_m4_slm(wg1, x_slm, 64, 64, tc, lane) : dot_iq3xxs_m4_slm(wg1, x_slm, 64, g3x_slm, ks_slm, 8, tc, lane);
+        const float4 u1 = is_q8 ? dot_q8xe2_m4_slm(wu1, x_slm, 64, 64, tc, lane) : dot_iq3xxs_m4_slm(wu1, x_slm, 64, g3x_slm, ks_slm, 8, tc, lane);
+
+        if (lane == 0) {
+            const float4 o0 = g0 * u0 / (1.0f + exp(-g0));
+            const float4 o1 = g1 * u1 / (1.0f + exp(-g1));
+            h_slm[0][sg] = o0.s0; h_slm[0][sg + 16] = o1.s0;
+            if (tc > 1) { h_slm[1][sg] = o0.s1; h_slm[1][sg + 16] = o1.s1; }
+            if (tc > 2) { h_slm[2][sg] = o0.s2; h_slm[2][sg + 16] = o1.s2; }
+            if (tc > 3) { h_slm[3][sg] = o0.s3; h_slm[3][sg + 16] = o1.s3; }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (sg < tc) {
+            quant32_from_slm(&h_slm[sg][0], Hq + (ulong)(tk.w + (uint)(t0 + sg)) * 16 + (ulong)blk, lane);
+        }
+        if (t0 + 4 < t_cnt) barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+SG16 kernel void moe_gu_mixed_m8_batch_q8_sg16(
+    global const Expert* experts,
+    global const ActQ8_32* Xq,
+    global const uchar* grid,
+    global const int* tok_ids,
+    global const uint4* tasks,
+    global ActQ8_32* Hq)
+{
+    __local ActQ8_32 x_slm[256];
+    __local float h_slm[4][32];
+    __local uint g3s_slm[512];
+    __local uint g3x_slm[256];
+    __local uchar ks_slm[128];
+    __local int tids_slm[8];
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4, lane = lid & 15;
+    const int blk = (int)get_group_id(0);
+    const int r0 = blk * 32 + sg;
+    const int r1 = r0 + 16;
+    const uint4 tk = tasks[get_group_id(1)];
+    const int t_cnt = min(8, (int)tk.z);
+    if (lid < t_cnt) tids_slm[lid] = tok_ids[tk.y + (uint)lid];
+    const Expert e = experts[tk.x];
+    const uint gc = e.gate.codec;
+    const uint uc = e.up.codec;
+    if (gc == 21u || uc == 21u) {
+        global const uint* gt = (global const uint*)(grid + OFF_IQ3S);
+        g3s_slm[lid] = gt[lid];
+        g3s_slm[lid + 256] = gt[lid + 256];
+    }
+    if (gc == 18u || uc == 18u) {
+        global const uint* gt = (global const uint*)(grid + OFF_IQ3XXS);
+        g3x_slm[lid] = gt[lid];
+        if (lid < 128) ks_slm[lid] = (grid + OFF_KSIGNS)[lid];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    global const uchar* wg0 = (global const uchar*)e.gate.address + (ulong)r0 * e.gate.stride;
+    global const uchar* wu0 = (global const uchar*)e.up.address + (ulong)r0 * e.up.stride;
+    global const uchar* wg1 = (global const uchar*)e.gate.address + (ulong)r1 * e.gate.stride;
+    global const uchar* wu1 = (global const uchar*)e.up.address + (ulong)r1 * e.up.stride;
+
+    for (int t0 = 0; t0 < t_cnt; t0 += 4) {
+        const int tc = min(4, t_cnt - t0);
+        if (lid < tc * 64) {
+            x_slm[lid] = Xq[(ulong)tids_slm[t0 + (lid >> 6)] * 64 + (lid & 63)];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float4 g0, g1, u0, u1;
+        if (gc == 9u) {
+            g0 = dot_q8xe2_m4_slm(wg0, x_slm, 64, 64, tc, lane);
+            g1 = dot_q8xe2_m4_slm(wg1, x_slm, 64, 64, tc, lane);
+        } else if (gc == 2u) {
+            g0 = dot_q4xe2_m4_slm(wg0, x_slm, 64, 64, tc, lane);
+            g1 = dot_q4xe2_m4_slm(wg1, x_slm, 64, 64, tc, lane);
+        } else if (gc == 21u) {
+            g0 = dot_iq3s_m4_slm(wg0, x_slm, 64, g3s_slm, 8, tc, lane);
+            g1 = dot_iq3s_m4_slm(wg1, x_slm, 64, g3s_slm, 8, tc, lane);
+        } else {
+            g0 = dot_iq3xxs_m4_slm(wg0, x_slm, 64, g3x_slm, ks_slm, 8, tc, lane);
+            g1 = dot_iq3xxs_m4_slm(wg1, x_slm, 64, g3x_slm, ks_slm, 8, tc, lane);
+        }
+        if (uc == 9u) {
+            u0 = dot_q8xe2_m4_slm(wu0, x_slm, 64, 64, tc, lane);
+            u1 = dot_q8xe2_m4_slm(wu1, x_slm, 64, 64, tc, lane);
+        } else if (uc == 2u) {
+            u0 = dot_q4xe2_m4_slm(wu0, x_slm, 64, 64, tc, lane);
+            u1 = dot_q4xe2_m4_slm(wu1, x_slm, 64, 64, tc, lane);
+        } else if (uc == 21u) {
+            u0 = dot_iq3s_m4_slm(wu0, x_slm, 64, g3s_slm, 8, tc, lane);
+            u1 = dot_iq3s_m4_slm(wu1, x_slm, 64, g3s_slm, 8, tc, lane);
+        } else {
+            u0 = dot_iq3xxs_m4_slm(wu0, x_slm, 64, g3x_slm, ks_slm, 8, tc, lane);
+            u1 = dot_iq3xxs_m4_slm(wu1, x_slm, 64, g3x_slm, ks_slm, 8, tc, lane);
+        }
+
+        if (lane == 0) {
+            const float4 o0 = g0 * u0 / (1.0f + exp(-g0));
+            const float4 o1 = g1 * u1 / (1.0f + exp(-g1));
+            h_slm[0][sg] = o0.s0; h_slm[0][sg + 16] = o1.s0;
+            if (tc > 1) { h_slm[1][sg] = o0.s1; h_slm[1][sg + 16] = o1.s1; }
+            if (tc > 2) { h_slm[2][sg] = o0.s2; h_slm[2][sg + 16] = o1.s2; }
+            if (tc > 3) { h_slm[3][sg] = o0.s3; h_slm[3][sg + 16] = o1.s3; }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (sg < tc) {
+            quant32_from_slm(&h_slm[sg][0], Hq + (ulong)(tk.w + (uint)(t0 + sg)) * 16 + (ulong)blk, lane);
+        }
+        if (t0 + 4 < t_cnt) barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+SG16 kernel void moe_dn_iq3s_m8_batch_sg16(
+    global const Expert* experts,
+    global const ActQ8_32* Hq,
+    global const uchar* grid,
+    global const int* tok_ids,
+    global const float* tok_weights,
+    global const uint4* tasks,
+    uint n_tiles,
+    uint m_tok,
+    global float* batch_out)
+{
+    __local ActQ8_32 h_slm[64];
+    __local uint g3s_slm[512];
+    __local int tids_slm[8];
+    __local float tw_slm[8];
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4, lane = lid & 15;
+    const int r0 = (int)get_group_id(0) * 32 + sg;
+    const int r1 = r0 + 16;
+
+    global const uint* gt = (global const uint*)(grid + OFF_IQ3S);
+    g3s_slm[lid] = gt[lid];
+    g3s_slm[lid + 256] = gt[lid + 256];
+
+    float8 a0 = (float8)(0.0f);
+    float8 a1 = (float8)(0.0f);
+
+    #define DN_ACC_TID(TID, V0, V1) { \
+        if ((TID) == 0) { a0.s0 += (V0); a1.s0 += (V1); } \
+        else if ((TID) == 1) { a0.s1 += (V0); a1.s1 += (V1); } \
+        else if ((TID) == 2) { a0.s2 += (V0); a1.s2 += (V1); } \
+        else if ((TID) == 3) { a0.s3 += (V0); a1.s3 += (V1); } \
+        else if ((TID) == 4) { a0.s4 += (V0); a1.s4 += (V1); } \
+        else if ((TID) == 5) { a0.s5 += (V0); a1.s5 += (V1); } \
+        else if ((TID) == 6) { a0.s6 += (V0); a1.s6 += (V1); } \
+        else if ((TID) == 7) { a0.s7 += (V0); a1.s7 += (V1); } \
+    }
+
+    for (uint ti = 0; ti < n_tiles; ++ti) {
+        const uint4 tk = tasks[ti];
+        const int t_cnt = min(8, (int)tk.z);
+        if (lid < t_cnt) {
+            tids_slm[lid] = tok_ids[tk.y + (uint)lid];
+            tw_slm[lid] = tok_weights[tk.y + (uint)lid];
+        }
+        const Expert e = experts[tk.x];
+        global const uchar* wd0 = (global const uchar*)e.down.address + (ulong)r0 * e.down.stride;
+        global const uchar* wd1 = (global const uchar*)e.down.address + (ulong)r1 * e.down.stride;
+
+        for (int t0 = 0; t0 < t_cnt; t0 += 4) {
+            const int tc = min(4, t_cnt - t0);
+            if (lid < tc * 16) {
+                h_slm[lid] = Hq[(ulong)(tk.w + (uint)(t0 + (lid >> 4))) * 16 + (lid & 15)];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            const bool is_q8 = (e.down.codec == 9u);
+            const float4 y0 = is_q8 ? dot_q8xe2_m4_slm(wd0, h_slm, 16, 16, tc, lane) : dot_iq3s_m4_slm(wd0, h_slm, 16, g3s_slm, 2, tc, lane);
+            const float4 y1 = is_q8 ? dot_q8xe2_m4_slm(wd1, h_slm, 16, 16, tc, lane) : dot_iq3s_m4_slm(wd1, h_slm, 16, g3s_slm, 2, tc, lane);
+
+            if (lane == 0) {
+                DN_ACC_TID(tids_slm[t0 + 0], y0.s0 * tw_slm[t0 + 0], y1.s0 * tw_slm[t0 + 0])
+                if (tc > 1) DN_ACC_TID(tids_slm[t0 + 1], y0.s1 * tw_slm[t0 + 1], y1.s1 * tw_slm[t0 + 1])
+                if (tc > 2) DN_ACC_TID(tids_slm[t0 + 2], y0.s2 * tw_slm[t0 + 2], y1.s2 * tw_slm[t0 + 2])
+                if (tc > 3) DN_ACC_TID(tids_slm[t0 + 3], y0.s3 * tw_slm[t0 + 3], y1.s3 * tw_slm[t0 + 3])
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+
+    if (lane == 0) {
+        if (0u < m_tok) { batch_out[0ul * 2048 + r0] += a0.s0; batch_out[0ul * 2048 + r1] += a1.s0; }
+        if (1u < m_tok) { batch_out[1ul * 2048 + r0] += a0.s1; batch_out[1ul * 2048 + r1] += a1.s1; }
+        if (2u < m_tok) { batch_out[2ul * 2048 + r0] += a0.s2; batch_out[2ul * 2048 + r1] += a1.s2; }
+        if (3u < m_tok) { batch_out[3ul * 2048 + r0] += a0.s3; batch_out[3ul * 2048 + r1] += a1.s3; }
+        if (4u < m_tok) { batch_out[4ul * 2048 + r0] += a0.s4; batch_out[4ul * 2048 + r1] += a1.s4; }
+        if (5u < m_tok) { batch_out[5ul * 2048 + r0] += a0.s5; batch_out[5ul * 2048 + r1] += a1.s5; }
+        if (6u < m_tok) { batch_out[6ul * 2048 + r0] += a0.s6; batch_out[6ul * 2048 + r1] += a1.s6; }
+        if (7u < m_tok) { batch_out[7ul * 2048 + r0] += a0.s7; batch_out[7ul * 2048 + r1] += a1.s7; }
+    }
+    #undef DN_ACC_TID
+}
+
+SG16 kernel void moe_dn_iq3xxs_m8_batch_sg16(
+    global const Expert* experts,
+    global const ActQ8_32* Hq,
+    global const uchar* grid,
+    global const int* tok_ids,
+    global const float* tok_weights,
+    global const uint4* tasks,
+    uint n_tiles,
+    uint m_tok,
+    global float* batch_out)
+{
+    __local ActQ8_32 h_slm[64];
+    __local uint g3x_slm[256];
+    __local uchar ks_slm[128];
+    __local int tids_slm[8];
+    __local float tw_slm[8];
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4, lane = lid & 15;
+    const int r0 = (int)get_group_id(0) * 32 + sg;
+    const int r1 = r0 + 16;
+
+    global const uint* gt = (global const uint*)(grid + OFF_IQ3XXS);
+    g3x_slm[lid] = gt[lid];
+    if (lid < 128) ks_slm[lid] = (grid + OFF_KSIGNS)[lid];
+
+    float8 a0 = (float8)(0.0f);
+    float8 a1 = (float8)(0.0f);
+
+    #define DN_ACC_TID(TID, V0, V1) { \
+        if ((TID) == 0) { a0.s0 += (V0); a1.s0 += (V1); } \
+        else if ((TID) == 1) { a0.s1 += (V0); a1.s1 += (V1); } \
+        else if ((TID) == 2) { a0.s2 += (V0); a1.s2 += (V1); } \
+        else if ((TID) == 3) { a0.s3 += (V0); a1.s3 += (V1); } \
+        else if ((TID) == 4) { a0.s4 += (V0); a1.s4 += (V1); } \
+        else if ((TID) == 5) { a0.s5 += (V0); a1.s5 += (V1); } \
+        else if ((TID) == 6) { a0.s6 += (V0); a1.s6 += (V1); } \
+        else if ((TID) == 7) { a0.s7 += (V0); a1.s7 += (V1); } \
+    }
+
+    for (uint ti = 0; ti < n_tiles; ++ti) {
+        const uint4 tk = tasks[ti];
+        const int t_cnt = min(8, (int)tk.z);
+        if (lid < t_cnt) {
+            tids_slm[lid] = tok_ids[tk.y + (uint)lid];
+            tw_slm[lid] = tok_weights[tk.y + (uint)lid];
+        }
+        const Expert e = experts[tk.x];
+        global const uchar* wd0 = (global const uchar*)e.down.address + (ulong)r0 * e.down.stride;
+        global const uchar* wd1 = (global const uchar*)e.down.address + (ulong)r1 * e.down.stride;
+
+        for (int t0 = 0; t0 < t_cnt; t0 += 4) {
+            const int tc = min(4, t_cnt - t0);
+            if (lid < tc * 16) {
+                h_slm[lid] = Hq[(ulong)(tk.w + (uint)(t0 + (lid >> 4))) * 16 + (lid & 15)];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            const bool is_q8 = (e.down.codec == 9u);
+            const float4 y0 = is_q8 ? dot_q8xe2_m4_slm(wd0, h_slm, 16, 16, tc, lane) : dot_iq3xxs_m4_slm(wd0, h_slm, 16, g3x_slm, ks_slm, 2, tc, lane);
+            const float4 y1 = is_q8 ? dot_q8xe2_m4_slm(wd1, h_slm, 16, 16, tc, lane) : dot_iq3xxs_m4_slm(wd1, h_slm, 16, g3x_slm, ks_slm, 2, tc, lane);
+
+            if (lane == 0) {
+                DN_ACC_TID(tids_slm[t0 + 0], y0.s0 * tw_slm[t0 + 0], y1.s0 * tw_slm[t0 + 0])
+                if (tc > 1) DN_ACC_TID(tids_slm[t0 + 1], y0.s1 * tw_slm[t0 + 1], y1.s1 * tw_slm[t0 + 1])
+                if (tc > 2) DN_ACC_TID(tids_slm[t0 + 2], y0.s2 * tw_slm[t0 + 2], y1.s2 * tw_slm[t0 + 2])
+                if (tc > 3) DN_ACC_TID(tids_slm[t0 + 3], y0.s3 * tw_slm[t0 + 3], y1.s3 * tw_slm[t0 + 3])
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+
+    if (lane == 0) {
+        if (0u < m_tok) { batch_out[0ul * 2048 + r0] += a0.s0; batch_out[0ul * 2048 + r1] += a1.s0; }
+        if (1u < m_tok) { batch_out[1ul * 2048 + r0] += a0.s1; batch_out[1ul * 2048 + r1] += a1.s1; }
+        if (2u < m_tok) { batch_out[2ul * 2048 + r0] += a0.s2; batch_out[2ul * 2048 + r1] += a1.s2; }
+        if (3u < m_tok) { batch_out[3ul * 2048 + r0] += a0.s3; batch_out[3ul * 2048 + r1] += a1.s3; }
+        if (4u < m_tok) { batch_out[4ul * 2048 + r0] += a0.s4; batch_out[4ul * 2048 + r1] += a1.s4; }
+        if (5u < m_tok) { batch_out[5ul * 2048 + r0] += a0.s5; batch_out[5ul * 2048 + r1] += a1.s5; }
+        if (6u < m_tok) { batch_out[6ul * 2048 + r0] += a0.s6; batch_out[6ul * 2048 + r1] += a1.s6; }
+        if (7u < m_tok) { batch_out[7ul * 2048 + r0] += a0.s7; batch_out[7ul * 2048 + r1] += a1.s7; }
+    }
+    #undef DN_ACC_TID
+}

@@ -7,7 +7,41 @@ const direct_io = @import("direct_io.zig");
 const Io = std.Io;
 const alignment = 4096;
 const mat_align = 64;
-const version = 4;
+pub const version: u32 = 5;
+pub const required_model_name = "Qwen4-35B-A3B-Ora-3.5bpw";
+pub const required_ple_type = gguf.GgmlType.iq4_nl;
+
+pub fn validateOraSource(trunk: *const gguf.GgufFile) !void {
+    const name = trunk.getStr("general.name") orelse "";
+    if (!std.mem.eql(u8, name, required_model_name)) {
+        std.debug.print(
+            "error: unsupported weights ('{s}').\n" ++
+                "kestrel only supports {s} (Ora Computing 3.5bpw). Run `kestrel pull` to download it.\n",
+            .{ name, required_model_name },
+        );
+        return error.UnsupportedModelWeights;
+    }
+}
+
+pub fn validateOraPack(file: *const gguf.GgufFile) !void {
+    const fmt = file.getU32("zeqwen.format") orelse {
+        std.debug.print(
+            "error: unrecognized or unpacked model file. Run `kestrel pull`, or pack {s} with `kestrel pack`.\n",
+            .{required_model_name},
+        );
+        return error.PackedModelRequired;
+    };
+    const src = file.getStr("zeqwen.source") orelse "";
+    const name = file.getStr("general.name") orelse "";
+    if (fmt != version or !std.mem.eql(u8, src, required_model_name) or !std.mem.eql(u8, name, required_model_name)) {
+        std.debug.print(
+            "error: incompatible .kestrel pack (format=v{d}, source='{s}', name='{s}').\n" ++
+                "This build expects v{d} {s}. Run `kestrel pull` or repack from {s}-00001-of-00002.gguf.\n",
+            .{ fmt, src, name, version, required_model_name, required_model_name },
+        );
+        return error.UnsupportedModelWeights;
+    }
+}
 
 pub const Ple = struct {
     info: gguf.TensorInfo,
@@ -20,6 +54,14 @@ pub const Ple = struct {
         const info = shard.getTensor("per_layer_token_embd.weight") orelse return error.MissingPle;
         if (info.n_dims != 2 or info.cols() != g.ple_dim or info.rows() != g.ple_rows)
             return error.WrongPleShard;
+        if (info.ggml_type != required_ple_type) {
+            std.debug.print(
+                "error: incompatible PLE shard (type={s}).\n" ++
+                    "Expected the Ora 3.5bpw IQ4_NL shard (Qwen4-35B-A3B-Ora-3.5bpw-00002-of-00002.gguf). Run `kestrel pull` to fetch it.\n",
+                .{@tagName(info.ggml_type)},
+            );
+            return error.WrongPleShard;
+        }
         var p: Ple = .{
             .info = info,
             .offset = shard.tensor_data_base + info.data_offset,
@@ -94,7 +136,7 @@ pub const ExpertLayout = struct {
 
     pub fn load(file: *const gguf.GgufFile, layer: usize) !ExpertLayout {
         const fmt = file.getU32("zeqwen.format") orelse return error.WrongPackVersion;
-        if (layer >= g.layers + g.mtp_layers or (fmt != 1 and fmt != 2 and fmt != 3 and fmt != 4)) return error.WrongPackVersion;
+        if (layer >= g.layers + g.mtp_layers or fmt != version) return error.WrongPackVersion;
         var codec: [3]gguf.GgmlType = undefined;
         for (&codec, codec_keys) |*c, key| {
             var ids41: [g.layers + g.mtp_layers]u32 = undefined;
@@ -135,11 +177,13 @@ const splits = [_]MatrixSplit{
     .{ .source = "hc_ffn_down_inject.weight", .first = "hc_ffn_down.weight", .second = "hc_ffn_inject.weight", .cols = g.residual, .first_rows = g.rank, .second_rows = g.streams },
 };
 pub const ExpertMode = enum {
+    compact,
     q4,
     q8,
     keep,
 
     pub fn parse(s: []const u8) !ExpertMode {
+        if (std.mem.eql(u8, s, "compact") or std.mem.eql(u8, s, "iq3") or std.mem.eql(u8, s, "auto")) return .compact;
         if (std.mem.eql(u8, s, "q4") or std.mem.eql(u8, s, "q4_xe2")) return .q4;
         if (std.mem.eql(u8, s, "q8") or std.mem.eql(u8, s, "q8_xe2")) return .q8;
         if (std.mem.eql(u8, s, "keep") or std.mem.eql(u8, s, "native")) return .keep;
@@ -148,6 +192,7 @@ pub const ExpertMode = enum {
 
     pub fn label(self: ExpertMode) []const u8 {
         return switch (self) {
+            .compact => "compact native IQ3 + Q4_0_XE2 sub-3b (zero bloat)",
             .q4 => "Q4_0_XE2 (MSE-refined)",
             .q8 => "Q8_0_XE2 (high-precision)",
             .keep => "native GGUF codecs (no re-quant)",
@@ -155,9 +200,37 @@ pub const ExpertMode = enum {
     }
 };
 
+pub fn targetExpertCodec(mode: ExpertMode, source: gguf.GgmlType, is_mtp: bool) !gguf.GgmlType {
+    if (source != .iq1_m and source != .iq1_s and
+        source != .iq2_xxs and source != .iq2_xs and source != .iq2_s and
+        source != .iq3_s and source != .iq3_xxs and source != .iq4_xs and source != .iq4_nl and
+        source != .q4_k and source != .q5_k and source != .q6_k and source != .q8_0 and
+        source != .q4_xe2 and source != .q8_xe2 and source != .f16 and source != .bf16)
+        return error.InvalidExpertCodec;
+    const is_sub3 = source == .iq1_m or source == .iq1_s or
+        source == .iq2_xxs or source == .iq2_xs or source == .iq2_s;
+    return switch (mode) {
+        .compact => if (is_sub3 or (is_mtp and source == .q4_k))
+            .q4_xe2
+        else if (source == .f16 or source == .bf16)
+            .q8_xe2
+        else
+            source,
+        .q4 => .q4_xe2,
+        .q8 => .q8_xe2,
+        .keep => if (is_sub3)
+            return error.InvalidExpertCodec
+        else if (source == .f16 or source == .bf16)
+            .q8_xe2
+        else
+            source,
+    };
+}
+
 const Plan = struct {
     tensors: std.ArrayList(Entry) = .empty,
-    codecs: [3][g.layers]u32 = undefined,
+    codecs: [3][g.layers + g.mtp_layers]u32 = undefined,
+    n_layers: usize = g.layers,
     data_bytes: u64 = 0,
 
     const Entry = struct {
@@ -180,10 +253,12 @@ const Plan = struct {
     }
 
     fn from(file: *const gguf.GgufFile, alloc: std.mem.Allocator, expert_mode: ExpertMode) !Plan {
-        var p: Plan = .{};
+        const has_mtp = file.getTensor("blk.40.nextn.eh_proj.weight") != null and
+            file.getTensor("blk.40.ffn_gate_exps.weight") != null;
+        var p: Plan = .{ .n_layers = if (has_mtp) g.layers + g.mtp_layers else g.layers };
         for (file.tensor_list.items) |t| {
             if (std.mem.eql(u8, t.name, "per_layer_token_embd.weight")) continue;
-            if (std.mem.startsWith(u8, t.name, "blk.40.")) continue;
+            if (!has_mtp and std.mem.startsWith(u8, t.name, "blk.40.")) continue;
             const period = if (std.mem.startsWith(u8, t.name, "blk.")) std.mem.indexOfScalarPos(u8, t.name, 4, '.') else null;
             const suffix = if (period) |dot| t.name[dot + 1 ..] else t.name;
             var expert = false;
@@ -250,10 +325,11 @@ const Plan = struct {
             }
         }
 
-        for (0..g.layers) |layer| {
+        for (0..p.n_layers) |layer| {
             var source: [3]gguf.GgmlType = undefined;
             var target: [3]gguf.GgmlType = undefined;
             var slices: [3][]const u8 = undefined;
+            const is_mtp = layer >= g.layers;
             for (stems, 0..) |stem, i| {
                 var name: [112]u8 = undefined;
                 const t = file.getTensor(try std.fmt.bufPrint(&name, "blk.{d}.{s}", .{ layer, stem })) orelse return error.MissingExperts;
@@ -261,20 +337,7 @@ const Plan = struct {
                 if (t.n_dims != 3 or t.cols() != shape[0] or t.rows() != shape[1] or t.experts() != g.experts)
                     return error.InvalidExpertShape;
                 source[i] = t.ggml_type;
-                if (source[i] != .iq1_m and source[i] != .iq1_s and
-                    source[i] != .iq2_xxs and source[i] != .iq2_xs and source[i] != .iq2_s and
-                    source[i] != .iq3_s and source[i] != .iq3_xxs and source[i] != .iq4_xs and source[i] != .iq4_nl and
-                    source[i] != .q4_k and source[i] != .q5_k and source[i] != .q6_k and source[i] != .q8_0 and
-                    source[i] != .q4_xe2 and source[i] != .q8_xe2 and source[i] != .f16 and source[i] != .bf16)
-                    return error.InvalidExpertCodec;
-                if (expert_mode == .keep and (source[i] == .iq1_m or source[i] == .iq1_s or
-                    source[i] == .iq2_xxs or source[i] == .iq2_xs or source[i] == .iq2_s))
-                    return error.InvalidExpertCodec;
-                target[i] = switch (expert_mode) {
-                    .q4 => .q4_xe2,
-                    .q8 => .q8_xe2,
-                    .keep => if (source[i] == .f16 or source[i] == .bf16) .q8_xe2 else source[i],
-                };
+                target[i] = try targetExpertCodec(expert_mode, source[i], is_mtp);
                 p.codecs[i][layer] = @backingInt(target[i]);
                 slices[i] = file.tensorSlice(t);
             }
@@ -310,6 +373,12 @@ fn keyU32(w: *Io.Writer, key: []const u8, v: u32) !void {
     try writeStr(w, key);
     try writeInt(w, u32, 4);
     try writeInt(w, u32, v);
+}
+
+fn keyStr(w: *Io.Writer, key: []const u8, v: []const u8) !void {
+    try writeStr(w, key);
+    try writeInt(w, u32, 8);
+    try writeStr(w, v);
 }
 
 fn keyArray(w: *Io.Writer, key: []const u8, v: []const u32) !void {
@@ -515,7 +584,7 @@ fn writeExpertMatrix(w: *Io.Writer, src: []const u8, from: gguf.GgmlType, to: gg
 }
 
 pub fn write(io: Io, alloc: std.mem.Allocator, trunk_path: []const u8, ple_path: []const u8, output_path: []const u8, log: *Io.Writer) !void {
-    return writeEx(io, alloc, trunk_path, ple_path, output_path, .q4, null, log);
+    return writeEx(io, alloc, trunk_path, ple_path, output_path, .compact, null, log);
 }
 
 pub fn writeEx(io: Io, alloc: std.mem.Allocator, trunk_path: []const u8, ple_path: []const u8, output_path: []const u8, expert_mode: ExpertMode, lora_spec: ?[]const u8, log: *Io.Writer) !void {
@@ -526,6 +595,7 @@ pub fn writeEx(io: Io, alloc: std.mem.Allocator, trunk_path: []const u8, ple_pat
     var trunk = try gguf.GgufFile.open(io, a, trunk_path);
     defer trunk.close();
     try g.validateTrunk(&trunk);
+    try validateOraSource(&trunk);
 
     const loras: []LoraMatrix = if (lora_spec) |ls| try loadLoraMatrices(io, a, ls) else &.{};
     for (loras) |lm| {
@@ -543,7 +613,7 @@ pub fn writeEx(io: Io, alloc: std.mem.Allocator, trunk_path: []const u8, ple_pat
     const buffer = try a.alloc(u8, 1024 * 1024);
     var file_writer = output.file.writer(io, buffer);
     const w = &file_writer.interface;
-    var metadata_count: u64 = 6;
+    var metadata_count: u64 = 7;
     for (trunk.metadata) |entry| {
         if (copyMetadata(entry.key)) metadata_count += 1;
     }
@@ -556,8 +626,9 @@ pub fn writeEx(io: Io, alloc: std.mem.Allocator, trunk_path: []const u8, ple_pat
     }
     try keyU32(w, "general.alignment", alignment);
     try keyU32(w, "zeqwen.format", version);
+    try keyStr(w, "zeqwen.source", required_model_name);
     try keyU32(w, "zeqwen.ple_offset", @intCast(ple.offset));
-    for (codec_keys, plan.codecs) |key, codes| try keyArray(w, key, &codes);
+    for (codec_keys, plan.codecs) |key, codes| try keyArray(w, key, codes[0..plan.n_layers]);
     for (plan.tensors.items) |entry| {
         const t = entry.info;
         try writeStr(w, t.name);
@@ -593,8 +664,8 @@ pub fn writeEx(io: Io, alloc: std.mem.Allocator, trunk_path: []const u8, ple_pat
                     try padding(w, expert.layout.stride - written_slot);
                 }
                 layer += 1;
-                if (layer % 5 == 0 or layer == g.layers) {
-                    try log.print("Packed expert slots for {d}/40 blocks (Q8_0_XE2 dense + 4K-aligned {s})\n", .{ layer, expert_mode.label() });
+                if (layer % 5 == 0 or layer == plan.n_layers) {
+                    try log.print("Packed expert slots for {d}/{d} blocks (Q8_0_XE2 dense + 4K-aligned {s})\n", .{ layer, plan.n_layers, expert_mode.label() });
                     try log.flush();
                 }
             },
@@ -619,10 +690,11 @@ pub fn applyLora(io: Io, alloc: std.mem.Allocator, trunk_path: []const u8, packe
     var trunk = try gguf.GgufFile.open(io, a, trunk_path);
     defer trunk.close();
     try g.validateTrunk(&trunk);
+    try validateOraSource(&trunk);
 
     var pkg = try gguf.GgufFile.openHeaderOnly(io, a, packed_path);
     defer pkg.close();
-    if (pkg.getU32("zeqwen.format") == null) return error.PackedModelRequired;
+    try validateOraPack(&pkg);
 
     const loras = try loadLoraMatrices(io, a, lora_spec);
 
@@ -704,7 +776,7 @@ pub fn inspect(io: Io, alloc: std.mem.Allocator, trunk_path: []const u8, ple_pat
         if (t.ggml_type != .i8 or t.n_dims != 2 or t.cols() != layout.stride or t.rows() != g.experts) return error.InvalidExpertShape;
     };
     try out.print("q4_lite {s}, {d} tensors: {d} dense bytes, {d} expert bytes\n", .{
-        if (is_packed) "pack" else "UD-IQ3_S trunk", trunk.tensor_list.items.len, dense, experts,
+        if (is_packed) "Ora-3.5bpw pack" else "Ora-3.5bpw trunk", trunk.tensor_list.items.len, dense, experts,
     });
     for (hist, 0..) |n, t| {
         if (n != 0) try out.print("  {s}: {d}\n", .{ @tagName(@as(gguf.GgmlType, @fromBackingInt(@intCast(t)))), n });
@@ -766,4 +838,17 @@ test "PLE fills missing predecessors with the hash EOS and resets at EOS" {
     try std.testing.expectEqualSlices(u32, &a, &b);
     try std.testing.expectEqual(1000 + ((23 * 7) ^ (45 * 11)) % 1009, c[0]);
     try std.testing.expectEqual(1000 + ((23 * 7) ^ (45 * 11) ^ (99 * 13)) % 1009, c[g.ple_heads_per_order]);
+}
+
+test "ExpertMode.compact preserves IQ3 and promotes sub-3-bit and MTP Q4_K" {
+    try std.testing.expectEqual(ExpertMode.compact, try ExpertMode.parse("compact"));
+    try std.testing.expectEqual(ExpertMode.compact, try ExpertMode.parse("iq3"));
+    try std.testing.expectEqual(gguf.GgmlType.iq3_s, try targetExpertCodec(.compact, .iq3_s, false));
+    try std.testing.expectEqual(gguf.GgmlType.iq3_xxs, try targetExpertCodec(.compact, .iq3_xxs, false));
+    try std.testing.expectEqual(gguf.GgmlType.q4_xe2, try targetExpertCodec(.compact, .iq2_s, false));
+    try std.testing.expectEqual(gguf.GgmlType.q4_xe2, try targetExpertCodec(.compact, .iq1_m, false));
+    try std.testing.expectEqual(gguf.GgmlType.q4_xe2, try targetExpertCodec(.compact, .q4_k, true));
+    try std.testing.expectEqual(gguf.GgmlType.q4_k, try targetExpertCodec(.compact, .q4_k, false));
+    try std.testing.expectEqual(gguf.GgmlType.q8_xe2, try targetExpertCodec(.compact, .bf16, false));
+    try std.testing.expectError(error.InvalidExpertCodec, targetExpertCodec(.keep, .iq2_s, false));
 }

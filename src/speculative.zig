@@ -47,7 +47,7 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
                 const freed_slot = self.l2_cache.evictAndGetSlot(p.layer, p.expert);
                 if (p.evicted != std.math.maxInt(u16)) {
                     if (self.batch.host_stage[1]) |hs1| {
-                        const ev_bytes = (hs1 + @as(usize, p.stage_idx) * lc.layout.stride)[0..lc.layout.stride];
+                        const ev_bytes = (hs1 + @as(usize, p.stage_idx) * self.max_slot_stride)[0..lc.layout.stride];
                         self.l2_cache.installEvictedAt(p.layer, p.evicted, ev_bytes, freed_slot);
                     }
                 }
@@ -87,6 +87,19 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
     self.n_token_misses = 0;
 
     const p_on = self.profile_detail;
+    const DiagState = struct {
+        var calls: u64 = 0;
+    };
+    const diag_sync = p_on and (DiagState.calls == 32);
+    if (p_on) DiagState.calls += 1;
+    var d_hc_att: u64 = 0;
+    var d_gdn: u64 = 0;
+    var d_qsa_proj: u64 = 0;
+    var d_qsa_attn: u64 = 0;
+    var d_qsa_out: u64 = 0;
+    var d_hc_rtr: u64 = 0;
+    var d_moe_gpu: u64 = 0;
+    var dt = if (diag_sync) std.Io.Clock.awake.now(self.io) else undefined;
     var prof_attn_ns: u64 = 0;
     var prof_sync_ns: u64 = 0;
     var prof_gpu_enq_ns: u64 = 0;
@@ -112,9 +125,13 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
             try self.device.plePostBatched(b.x, b.gates, b.update, p.key_norm_dev, p.query_norm_dev, p.conv_norm_dev, p.conv_dev, self.ple_history_dev, pos0, m);
         }
 
+        if (diag_sync) { try self.device.driver.syncImm(); dt = std.Io.Clock.awake.now(self.io); }
         try self.mixBatchedQ8(layer.attn, b.x, b.input, b.act, b.inject, m);
-        if (dflash_mod.tapIndex(l)) |tidx| {
-            try self.device.dflashCopyTap(b.input, self.dflash_aux_dev.?, m, tidx);
+        if (diag_sync) { try self.device.driver.syncImm(); const n = std.Io.Clock.awake.now(self.io); d_hc_att += @intCast(dt.durationTo(n).nanoseconds); dt = n; }
+        if (self.dflash_aux_dev) |aux_dev| {
+            if (dflash_mod.tapIndex(l)) |tidx| {
+                try self.device.dflashCopyTap(b.input, aux_dev, m, tidx);
+            }
         }
 
         switch (layer.attention) {
@@ -147,6 +164,7 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
                 try self.device.gdnPostBatched(b.gvalue, b.gate, w.norm_dev, m);
                 try self.device.quantActBatched(b.gvalue, b.act, m, g.value);
                 try self.device.gemmBatched(w.output, b.gvalue, b.act, m, g.value, b.update, hidden);
+                if (diag_sync) { try self.device.driver.syncImm(); const n = std.Io.Clock.awake.now(self.io); d_gdn += @intCast(dt.durationTo(n).nanoseconds); dt = n; }
             },
             .qsa => |w| {
                 const qg_n = g.q_heads * 2 * g.head_dim;
@@ -170,6 +188,7 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
                 const sv = self.verify_qsa_stage_v.? + w.state * layer_stage_bytes;
                 const old_M = sealkv.sealedEnd(pos0);
                 try self.device.sealkvPrepStageBatched(b.qkv, b.k_tmp, b.v_tmp, w.q_norm_dev, w.k_norm_dev, b.gate, b.gvalue, sk, sv, pos0, m);
+                if (diag_sync) { try self.device.driver.syncImm(); const n = std.Io.Clock.awake.now(self.io); d_qsa_proj += @intCast(dt.durationTo(n).nanoseconds); dt = n; }
                 if (pos0 >= 128) {
                     // Saturates all Xe-cores with Split-K XMX attention + fused ActQ8 quantization!
                     try self.device.sealkvVerifySplitK(kv, self.kv_layout, sk, sv, b.gate, b.gvalue, b.y, b.act, pos0, old_M, m);
@@ -177,7 +196,9 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
                     try self.device.sealkvCausalPrefill(kv, self.kv_layout, sk, sv, b.gate, b.gvalue, b.y, pos0, old_M, m);
                     try self.device.quantActBatched(b.y, b.act, m, g.q_heads * g.head_dim);
                 }
+                if (diag_sync) { try self.device.driver.syncImm(); const n = std.Io.Clock.awake.now(self.io); d_qsa_attn += @intCast(dt.durationTo(n).nanoseconds); dt = n; }
                 try self.device.gemmBatched(w.output, b.y, b.act, m, g.q_heads * g.head_dim, b.update, hidden);
+                if (diag_sync) { try self.device.driver.syncImm(); const n = std.Io.Clock.awake.now(self.io); d_qsa_out += @intCast(dt.durationTo(n).nanoseconds); dt = n; }
             },
         }
 
@@ -194,18 +215,38 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
             try self.device.gemmBatched(layer.router, b.input, b.act, m, hidden, b.router_logits, g.experts);
             try self.device.gemmBatched(layer.shared_gate, b.input, b.act, m, hidden, b.shared_gate, 1);
         }
-        try self.device.routerTop8Batched(b.router_logits, b.shared_gate, b.sel_ids, b.sel_w, m);
-
         const route_count = m * (g.routed + 1);
-        // Copy ALREADY GPU-quantized ActQ8_32 directly (3.2x smaller than f32 b.input + 0 CPU quantization!)
-        try self.device.driver.copyQueued(self.verify_act_pin.?, b.act, act_host_bytes);
-        try self.device.driver.copyQueued(self.host_mailbox.?, b.sel_ids, route_count * @sizeOf(i32));
+        self.decode_seq +%= 1;
+        if (self.decode_seq == 0) self.decode_seq = 1;
+        const expected_seq = self.decode_seq;
+        const xq_u32_cnt: u32 = @intCast(act_host_bytes / 4);
+        // Fused 1-WG top-8 router + ActQ8_32 PCIe posted write + system-scope atomic release (~1-2us wakeup vs ~150us WDDM copySync!)
+        try self.device.routerTop8VerifyMailbox(
+            b.router_logits,
+            b.shared_gate,
+            b.act,
+            self.host_mailbox.?,
+            self.verify_act_pin.?,
+            xq_u32_cnt,
+            expected_seq,
+            m,
+        );
         if (p_on) {
             const now = std.Io.Clock.awake.now(self.io);
             prof_attn_ns += @intCast(t_clk.durationTo(now).nanoseconds);
             t_clk = now;
         }
-        try self.device.driver.copySync(self.host_mailbox.? + 512, b.sel_w, route_count * f32_bytes);
+        const seq_ptr: *align(4) u32 = @ptrCast(@alignCast(self.host_mailbox.? + 2752));
+        var spins: u32 = 0;
+        while (@atomicLoad(u32, seq_ptr, .acquire) != expected_seq) {
+            std.atomic.spinLoopHint();
+            spins += 1;
+            if (spins == 50_000_000) {
+                try self.device.driver.syncImm();
+                break;
+            }
+        }
+        if (diag_sync) { const n = std.Io.Clock.awake.now(self.io); d_hc_rtr += @intCast(dt.durationTo(n).nanoseconds); dt = n; }
         if (p_on) {
             const now = std.Io.Clock.awake.now(self.io);
             prof_sync_ns += @intCast(t_clk.durationTo(now).nanoseconds);
@@ -246,9 +287,10 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
         const gu_codec: gguf.GgmlType = if (lay.codec[0] == lay.codec[1]) lay.codec[0] else .f32;
         const dn_codec: gguf.GgmlType = lay.codec[2];
         const sh_gu_codec: gguf.GgmlType = @fromBackingInt(@intCast(layer.shared.gate.codec));
+        const sh_up_codec: gguf.GgmlType = @fromBackingInt(@intCast(layer.shared.up.codec));
         const sh_dn_codec: gguf.GgmlType = @fromBackingInt(@intCast(layer.shared.down.codec));
-        const do_batch_moe = (gu_codec == .q4_xe2 and dn_codec == .q4_xe2 and self.device.moe_gu_batch_q8_k != null);
-        const batch_shared = (do_batch_moe and sh_gu_codec == .q4_xe2 and sh_dn_codec == .q4_xe2);
+        const do_batch_moe = (gpu.Gpu.supportsBatchMoe(lay.codec[0], lay.codec[1], lay.codec[2]) and self.device.moe_gu_batch_q8_k != null);
+        const batch_shared = (do_batch_moe and sh_gu_codec == sh_up_codec and (sh_gu_codec == gu_codec or sh_gu_codec == .q8_xe2) and (sh_dn_codec == dn_codec or sh_dn_codec == .q8_xe2));
 
         for (0..g.experts) |e| {
             if (counts[e] == 0) continue;
@@ -284,7 +326,13 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
         // Offload up to ~30% of pinned L2 cold misses (prioritizing multi-token counts[e] >= 2)
         // via async imm_copy DMA -> b.moe_stage[l&1] -> GPU XMX moeBatchQ4Xe2 concurrently with CPU AVX2!
         const dma_slot: usize = l & 1;
-        const target_dma: usize = if (do_batch_moe and n_miss_all >= 3) @min(stage_batch, (n_miss_all + 2) / 4) else 0;
+        // Optimal hybrid split for 4-row AVX2 IQ3_S/IQ3_XXS + Arc B580:
+        // - 1..2 misses/layer: run purely on CPU (hidden under GPU res MoE, zero DMA/launch bubbles).
+        // - >=3 misses/layer: offload ~60% to GPU DMA so cpu_moe stays <=12ms even on k=3/k=4.
+        const target_dma: usize = if (do_batch_moe and n_miss_all >= 3)
+            @min(stage_batch, (n_miss_all * 3) / 5)
+        else
+            0;
         var is_dma: [64]bool = @splat(false);
         if (target_dma > 0) {
             // Pass 1: multi-token cold experts (highest CPU compute cost per byte -> biggest GPU win)
@@ -357,6 +405,7 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
             try self.device.moeGroupedDn(dptr, b.act2, tptr, wptr, n_tok, b.update, sh_dn_codec);
         }
 
+        if (diag_sync) { try self.device.driver.syncImm(); dt = std.Io.Clock.awake.now(self.io); }
         if (do_batch_moe) {
             var n_res_tiles: usize = 0;
             var hq_cur: u32 = 0;
@@ -398,13 +447,13 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
             }
             if (n_res_tiles > 0) {
                 // 2 fused super-kernel launches for ALL resident experts + shared expert!
-                try self.device.moeBatchQ4Xe2(b.moe_desc, b.act, b.moe_tok_ids, b.moe_tok_w, self.verify_tasks_dev.?, n_res_tiles, b.act2, b.update);
+                try self.device.moeBatchSmallM(b.moe_desc, b.act, b.moe_tok_ids, b.moe_tok_w, self.verify_tasks_dev.?, n_res_tiles, m, b.act2, b.update, lay.codec[0], lay.codec[1], dn_codec);
             }
             if (n_dma > 0) {
                 // Wait on GPU for async PCIe DMA into b.moe_stage[dma_slot], then run staged cold experts on GPU while CPU runs the rest!
                 try self.device.driver.waitCopyOnCompute(dma_slot);
                 const dma_tasks_dev = self.verify_tasks_dev.? + n_res_tiles * @sizeOf(gpu.MoeTileTask);
-                try self.device.moeBatchQ4Xe2(b.moe_desc, b.act, b.moe_tok_ids, b.moe_tok_w, dma_tasks_dev, n_dma, b.act2, b.update);
+                try self.device.moeBatchSmallM(b.moe_desc, b.act, b.moe_tok_ids, b.moe_tok_w, dma_tasks_dev, n_dma, m, b.act2, b.update, lay.codec[0], lay.codec[1], dn_codec);
             }
         } else {
             for (res_list[0..n_res]) |eu16| {
@@ -420,6 +469,7 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
             }
         }
 
+        if (diag_sync) { try self.device.driver.syncImm(); const n = std.Io.Clock.awake.now(self.io); d_moe_gpu += @intCast(dt.durationTo(n).nanoseconds); dt = n; }
         if (p_on) {
             prof_res_exps += n_res;
             prof_miss_exps += n_cpu_pf;
@@ -473,19 +523,26 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
             const e: usize = tm.expert;
             const lc = &self.layers[l].cache;
             if (lc.map[e] != std.math.maxInt(u16)) continue;
+            if (self.inFlight(l, e)) continue;
             const hit = self.l2_cache.peekPinned(l, e) orelse continue;
-            var victim_slot: u16 = 0;
+            var victim_opt: ?u16 = null;
             var min_stamp: u64 = std.math.maxInt(u64);
             for (0..lc.ways) |way| {
                 if (lc.owner[way] == std.math.maxInt(u16)) {
-                    victim_slot = @intCast(way);
-                    break;
+                    var busy = false;
+                    for (self.pending.items) |p| if (p.layer == l and p.slot == way) { busy = true; break; };
+                    if (!busy) {
+                        victim_opt = @intCast(way);
+                        break;
+                    }
+                    continue;
                 }
                 if (lc.stamps[way] < min_stamp) {
                     min_stamp = lc.stamps[way];
-                    victim_slot = @intCast(way);
+                    victim_opt = @intCast(way);
                 }
             }
+            const victim_slot = victim_opt orelse continue;
             const old_e = lc.owner[victim_slot];
             if (old_e != std.math.maxInt(u16)) {
                 lc.map[old_e] = std.math.maxInt(u16);
@@ -493,13 +550,13 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
             }
             const stride = lc.layout.stride;
             const h2d_src: [*]const u8 = if (hit.pinned) hit.ptr else blk_cp: {
-                const dst_stage = hs0 + n_sched * stride;
+                const dst_stage = hs0 + n_sched * self.max_slot_stride;
                 @memcpy(dst_stage[0..stride], hit.ptr[0..stride]);
                 break :blk_cp dst_stage;
             };
             const dst_vram = lc.memory + @as(usize, victim_slot) * stride;
             if (old_e != std.math.maxInt(u16)) {
-                try self.device.driver.copyAsyncDirect(hs1 + n_sched * stride, dst_vram, stride);
+                try self.device.driver.copyAsyncDirect(hs1 + n_sched * self.max_slot_stride, dst_vram, stride);
             }
             try self.device.driver.copyAsyncDirect(dst_vram, h2d_src, stride);
             try self.pending.append(self.alloc, .{
@@ -515,6 +572,9 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
     }
 
     if (p_on) t_clk = std.Io.Clock.awake.now(self.io);
+    if (self.mtp) |m_mtp| {
+        try self.device.driver.copyQueued(m_mtp.verify_h_dev, b.x, m * residual * f32_bytes);
+    }
     try self.mixBatchedQ8(self.head, b.x, b.input, b.act, b.inject, m);
     try self.device.gemmBatched(self.output, b.input, b.act, m, hidden, self.verify_logits_dev.?, g.vocab);
     if (want_full_logits) {
@@ -525,6 +585,22 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
         const topk_n = m * dflash_mod.topk_chunks * dflash_mod.selector_top_k;
         try self.device.driver.copyQueued(self.verify_topk_ids_pin.?, self.verify_topk_ids_dev.?, topk_n * @sizeOf(u32));
         try self.device.driver.copySync(self.verify_topk_vals_pin.?, self.verify_topk_vals_dev.?, topk_n * f32_bytes);
+    }
+    if (diag_sync) {
+        std.debug.print(
+            "[vblk-gpu-diag pos={d} m={d}] hc_att={d:.2}ms gdn={d:.2}ms qsa_proj={d:.2}ms qsa_attn={d:.2}ms qsa_out={d:.2}ms hc_rtr={d:.2}ms moe_gpu={d:.2}ms (res={d} dma={d})\n",
+            .{
+                pos0, m,
+                @as(f64, @floatFromInt(d_hc_att)) / 1e6,
+                @as(f64, @floatFromInt(d_gdn)) / 1e6,
+                @as(f64, @floatFromInt(d_qsa_proj)) / 1e6,
+                @as(f64, @floatFromInt(d_qsa_attn)) / 1e6,
+                @as(f64, @floatFromInt(d_qsa_out)) / 1e6,
+                @as(f64, @floatFromInt(d_hc_rtr)) / 1e6,
+                @as(f64, @floatFromInt(d_moe_gpu)) / 1e6,
+                prof_res_exps, prof_dma_exps,
+            },
+        );
     }
     if (p_on) {
         prof_head_ns = @intCast(t_clk.durationTo(std.Io.Clock.awake.now(self.io)).nanoseconds);
@@ -617,5 +693,11 @@ pub fn commitVerify(self: *Engine, k_acc: usize, m: usize, pos0: usize, block: [
     self.tokens.appendSliceAssumeCapacity(block[0..k_acc]);
     if (self.dflash) |df| {
         try df.appendContextKV(self.dflash_aux_dev.?, pos0, k_acc);
+    }
+    if (self.mtp) |m_mtp| {
+        if (k_acc > 0) {
+            try self.device.driver.copyQueued(m_mtp.last_h_dev, m_mtp.verify_h_dev + (k_acc - 1) * residual * f32_bytes, residual * f32_bytes);
+            m_mtp.has_h = true;
+        }
     }
 }

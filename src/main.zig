@@ -13,20 +13,24 @@ const generate = @import("generate.zig");
 const server = @import("server.zig");
 const bench_mod = @import("bench.zig");
 const update_check = @import("update_check.zig");
+const ui = @import("ui.zig");
 
 const default_model = "";
 const default_ple = "";
 
-const auto_model_path = "models\\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.kestrel";
-const auto_ple_path = "models\\Qwen4-35B-A3B-ngram-Q8_0.gguf";
-const auto_mmproj_path = "models\\mmproj-Qwen4-35B-A3B-BF16.gguf";
-const legacy_model_path = "models\\Qwen4-35B-A3B-UD-IQ3_S.kestrel";
-const legacy_ple_path = "models\\Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf";
-const legacy_mmproj_path = "models\\mmproj-F16.gguf";
+const ora_model_filename = "Qwen4-35B-A3B-Ora-3.5bpw.kestrel";
+const ora_ple_filename = "Qwen4-35B-A3B-Ora-3.5bpw-00002-of-00002.gguf";
+const ora_mmproj_filename = "mmproj-Qwen4-35B-A3B-BF16.gguf";
+const auto_model_path = "models\\" ++ ora_model_filename;
+const auto_ple_path = "models\\" ++ ora_ple_filename;
+const auto_mmproj_path = "models\\" ++ ora_mmproj_filename;
 
 extern "kernel32" fn CreateMutexA(lpMutexAttributes: ?*anyopaque, bInitialOwner: i32, lpName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 extern "kernel32" fn CloseHandle(hObject: *anyopaque) callconv(.winapi) i32;
+extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
+extern "kernel32" fn MoveFileExA(lpExistingFileName: [*:0]const u8, lpNewFileName: [*:0]const u8, dwFlags: u32) callconv(.winapi) i32;
+extern "kernel32" fn DeleteFileA(lpFileName: [*:0]const u8) callconv(.winapi) i32;
 
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
@@ -37,11 +41,7 @@ const InstanceLock = struct {
         const h = CreateMutexA(null, 0, "Local\\kestrel_gpu_engine_lock") orelse return error.MutexCreateFailed;
         if (GetLastError() == ERROR_ALREADY_EXISTS) {
             _ = CloseHandle(h);
-            std.debug.print(
-                "error: Another kestrel instance is already running.\n" ++
-                    "Close the running kestrel process first (e.g. `Stop-Process -Name kestrel`) to prevent GPU VRAM/RAM exhaustion.\n",
-                .{},
-            );
+            ui.printErr("another kestrel instance is already running. Stop it first (`Stop-Process -Name kestrel`).", .{});
             return error.AlreadyRunning;
         }
         return .{ .handle = h };
@@ -58,58 +58,350 @@ const dflash_config_url = "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2
 const dflash_model_bytes: u64 = 790_326_352;
 const dflash_config_bytes: u64 = 2_072;
 
+const pack_repo_url = "https://huggingface.co/orphytype/Qwen4-35B-A3B-Ora-3.5bpw-kestrel/resolve/main/";
+
 const PullFile = struct {
     name: []const u8,
     url: []const u8,
     expected_bytes: u64,
     label: []const u8,
+    /// When expected_bytes is 0 (size not yet pinned), a local file at
+    /// least this large is treated as a complete download.
+    min_bytes: u64 = 0,
     is_vision: bool = false,
     is_pi_lora: bool = false,
     is_dflash: bool = false,
 };
 
+/// Self-contained Ora 3.5bpw pack + IQ4_NL PLE shard + BF16 vision projector (all hosted in orphytype/Qwen4-35B-A3B-Ora-3.5bpw-kestrel).
 const pull_files = [_]PullFile{
     .{
-        .name = "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.kestrel",
-        .url = "https://huggingface.co/orphytype/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-kestrel/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.kestrel",
-        .expected_bytes = 21_676_580_864,
-        .label = "Packed model weights (~20.2 GiB)",
+        .name = ora_model_filename,
+        .url = pack_repo_url ++ ora_model_filename,
+        .expected_bytes = 19_084_099_584,
+        .min_bytes = 16 << 30,
+        .label = "Ora 3.5bpw model pack (17.77 GiB, IQ3_S/IQ3_XXS/Q4_XE2 + MTP)",
     },
     .{
-        .name = "Qwen4-35B-A3B-ngram-Q8_0.gguf",
-        .url = "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
-        .expected_bytes = 21_760_487_616,
-        .label = "PLE / n-gram Q8_0 shard (~20.3 GiB)",
+        .name = ora_ple_filename,
+        .url = pack_repo_url ++ ora_ple_filename,
+        .expected_bytes = 11_520_258_240,
+        .label = "Ora 3.5bpw PLE / n-gram table (10.73 GiB, IQ4_NL)",
     },
     .{
-        .name = "mmproj-Qwen4-35B-A3B-BF16.gguf",
-        .url = "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-BF16.gguf",
-        .expected_bytes = 902_822_048,
-        .label = "Vision encoder BF16 (~0.84 GiB)",
+        .name = ora_mmproj_filename,
+        .url = pack_repo_url ++ ora_mmproj_filename,
+        .expected_bytes = 902_822_144,
+        .label = "BF16 vision encoder (861 MiB)",
         .is_vision = true,
     },
     .{
         .name = lora_mod.pi_lora_filename,
         .url = lora_mod.pi_lora_url,
         .expected_bytes = lora_mod.pi_lora_expected_bytes,
-        .label = "Pi-Agent v2 LoRA F16 (~84.6 MiB)",
+        .label = "AtomicChat Pi-LoRA (201 KiB, F16)",
         .is_pi_lora = true,
     },
     .{
         .name = "dflash2\\config.json",
         .url = dflash_config_url,
         .expected_bytes = dflash_config_bytes,
-        .label = "DFlash2 draft config (~2 KiB)",
+        .label = "DFlash2 config (2 KiB)",
         .is_dflash = true,
     },
     .{
         .name = "dflash2\\model.safetensors",
         .url = dflash_model_url,
         .expected_bytes = dflash_model_bytes,
-        .label = "DFlash2 speculative draft BF16 (~754 MiB)",
+        .label = "DFlash2 draft model (754 MiB, BF16)",
         .is_dflash = true,
     },
 };
+
+const default_download_threads: usize = 8;
+const download_chunk_bytes: u64 = 32 * 1024 * 1024; // 32 MiB per Range request
+
+fn probeContentLength(io: std.Io, url: []const u8) ?u64 {
+    const smp = std.heap.smp_allocator;
+    const res = std.process.run(smp, io, .{
+        .argv = &.{ "curl.exe", "-fsSIL", "--connect-timeout", "15", "--max-time", "30", url },
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(8192),
+    }) catch return null;
+    defer smp.free(res.stdout);
+    defer smp.free(res.stderr);
+    switch (res.term) {
+        .exited => |code| if (code != 0) return null,
+        else => return null,
+    }
+    var found: ?u64 = null;
+    var lines = std.mem.splitScalar(u8, res.stdout, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
+            const val = std.mem.trim(u8, line["content-length:".len..], " \t\r");
+            if (std.fmt.parseInt(u64, val, 10)) |n| {
+                if (n > 0) found = n;
+            } else |_| {}
+        }
+    }
+    return found;
+}
+
+const ParallelDownloadCtx = struct {
+    io: std.Io,
+    url: []const u8,
+    parts_path: []const u8,
+    out_file: std.Io.File,
+    total_bytes: u64,
+    n_chunks: usize,
+    bitmap: []u8,
+    next_chunk: std.atomic.Value(usize),
+    bytes_done: std.atomic.Value(u64),
+    workers_done: std.atomic.Value(u32),
+    failed: std.atomic.Value(u32),
+    file_lock: std.atomic.Value(u32),
+
+    fn acquireLock(self: *ParallelDownloadCtx) void {
+        while (self.file_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn releaseLock(self: *ParallelDownloadCtx) void {
+        self.file_lock.store(0, .release);
+    }
+};
+
+fn downloadChunkWorker(ctx: *ParallelDownloadCtx) void {
+    defer _ = ctx.workers_done.fetchAdd(1, .acq_rel);
+    const smp = std.heap.smp_allocator;
+    const cwd = std.Io.Dir.cwd();
+
+    while (true) {
+        if (ctx.failed.load(.acquire) != 0) return;
+        const c = ctx.next_chunk.fetchAdd(1, .acq_rel);
+        if (c >= ctx.n_chunks) return;
+        if (ctx.bitmap[c] != 0) continue;
+
+        const start: u64 = @as(u64, c) * download_chunk_bytes;
+        const end: u64 = @min(ctx.total_bytes - 1, start + download_chunk_bytes - 1);
+        const want: usize = @intCast(end - start + 1);
+        var range_buf: [64]u8 = undefined;
+        const range_str = std.fmt.bufPrint(&range_buf, "{d}-{d}", .{ start, end }) catch {
+            ctx.failed.store(1, .release);
+            return;
+        };
+
+        var ok = false;
+        var attempt: usize = 0;
+        while (attempt < 4) : (attempt += 1) {
+            if (ctx.failed.load(.acquire) != 0) return;
+            const res = std.process.run(smp, ctx.io, .{
+                .argv = &.{
+                    "curl.exe",
+                    "-fsSL",
+                    "--connect-timeout",
+                    "15",
+                    "--speed-limit",
+                    "32768",
+                    "--speed-time",
+                    "20",
+                    "--range",
+                    range_str,
+                    ctx.url,
+                },
+                .stdout_limit = .limited(@as(usize, @intCast(download_chunk_bytes)) + 65536),
+                .stderr_limit = .limited(4096),
+            }) catch {
+                Sleep(1000);
+                continue;
+            };
+            defer smp.free(res.stdout);
+            defer smp.free(res.stderr);
+
+            const exited_ok = switch (res.term) {
+                .exited => |code| code == 0,
+                else => false,
+            };
+            if (!exited_ok or res.stdout.len != want) {
+                Sleep(1000);
+                continue;
+            }
+
+            ctx.acquireLock();
+            const write_err: ?anyerror = blk: {
+                ctx.out_file.writePositionalAll(ctx.io, res.stdout, start) catch |e| break :blk e;
+                ctx.bitmap[c] = 1;
+                cwd.writeFile(ctx.io, .{ .sub_path = ctx.parts_path, .data = ctx.bitmap }) catch {};
+                break :blk null;
+            };
+            ctx.releaseLock();
+
+            if (write_err != null) {
+                ctx.failed.store(1, .release);
+                return;
+            }
+            _ = ctx.bytes_done.fetchAdd(want, .acq_rel);
+            ok = true;
+            break;
+        }
+        if (!ok) {
+            ctx.failed.store(1, .release);
+            return;
+        }
+    }
+}
+
+fn downloadSingleStream(io: std.Io, dest: []const u8, url: []const u8) !void {
+    const t0 = std.Io.Clock.awake.now(io);
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "curl.exe", "-sS", "-L", "-C", "-", "--fail", "-o", dest, url },
+    });
+    const term = try child.wait(io);
+    switch (term) {
+        .exited => |code| {
+            if (code != 0) {
+                ui.printErr("curl.exe exited with code {d} while downloading {s}", .{ code, dest });
+                return error.DownloadFailed;
+            }
+        },
+        else => return error.DownloadFailed,
+    }
+    const dt = @max(0.01, @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds)) * 1e-9);
+    const sz: u64 = if (std.Io.Dir.cwd().statFile(io, dest, .{})) |st| st.size else |_| 0;
+    const mibs = if (sz > 0) @as(f64, @floatFromInt(sz)) / (dt * 1024.0 * 1024.0) else 0.0;
+    ui.finishDownload(sz, mibs, dt);
+}
+
+fn downloadFileParallel(io: std.Io, dest: []const u8, url: []const u8, expected_bytes: u64, threads_in: usize) !void {
+    if (std.fs.path.dirname(dest)) |parent| {
+        if (parent.len > 0) try std.Io.Dir.cwd().createDirPath(io, parent);
+    }
+    const threads = @max(@as(usize, 1), @min(@as(usize, 32), threads_in));
+    const total_bytes: u64 = if (expected_bytes > 0) expected_bytes else (probeContentLength(io, url) orelse 0);
+    if (total_bytes > 0) {
+        if (std.Io.Dir.cwd().statFile(io, dest, .{})) |st| {
+            if (st.size == total_bytes) {
+                std.debug.print("  {s}✓{s} already downloaded {s}({d:.2} GiB){s}\n", .{ ui.a(ui.bgrn), ui.a(ui.rst), ui.a(ui.gry), @as(f64, @floatFromInt(st.size)) / (1024.0 * 1024.0 * 1024.0), ui.a(ui.rst) });
+                return;
+            }
+        } else |_| {}
+    }
+    if (threads <= 1 or total_bytes < download_chunk_bytes * 2) {
+        return downloadSingleStream(io, dest, url);
+    }
+
+    const smp = std.heap.smp_allocator;
+    const cwd = std.Io.Dir.cwd();
+    const part_path = try std.fmt.allocPrint(smp, "{s}.part", .{dest});
+    defer smp.free(part_path);
+    const parts_path = try std.fmt.allocPrint(smp, "{s}.parts", .{dest});
+    defer smp.free(parts_path);
+
+    const n_chunks: usize = @intCast((total_bytes + download_chunk_bytes - 1) / download_chunk_bytes);
+    const bitmap = try smp.alloc(u8, n_chunks);
+    defer smp.free(bitmap);
+    @memset(bitmap, 0);
+
+    var initial_done: u64 = 0;
+    if (fileExists(io, part_path)) {
+        if (cwd.readFileAlloc(io, parts_path, smp, .limited(4 * 1024 * 1024))) |saved| {
+            defer smp.free(saved);
+            if (saved.len == n_chunks) {
+                @memcpy(bitmap, saved);
+                for (0..n_chunks) |c| {
+                    if (bitmap[c] != 0) {
+                        const start: u64 = @as(u64, c) * download_chunk_bytes;
+                        const end: u64 = @min(total_bytes - 1, start + download_chunk_bytes - 1);
+                        initial_done += end - start + 1;
+                    }
+                }
+            }
+        } else |_| {}
+    } else {
+        try cwd.writeFile(io, .{ .sub_path = part_path, .data = "" });
+    }
+
+    var out_file = try cwd.openFile(io, part_path, .{ .mode = .read_write });
+    var file_open = true;
+    defer if (file_open) out_file.close(io);
+
+    const n_workers: usize = @min(threads, n_chunks);
+    var ctx = ParallelDownloadCtx{
+        .io = io,
+        .url = url,
+        .parts_path = parts_path,
+        .out_file = out_file,
+        .total_bytes = total_bytes,
+        .n_chunks = n_chunks,
+        .bitmap = bitmap,
+        .next_chunk = std.atomic.Value(usize).init(0),
+        .bytes_done = std.atomic.Value(u64).init(initial_done),
+        .workers_done = std.atomic.Value(u32).init(0),
+        .failed = std.atomic.Value(u32).init(0),
+        .file_lock = std.atomic.Value(u32).init(0),
+    };
+
+    const t0 = std.Io.Clock.awake.now(io);
+    var worker_threads: [32]std.Thread = undefined;
+    var spawned: usize = 0;
+    errdefer {
+        ctx.failed.store(1, .release);
+        for (worker_threads[0..spawned]) |*th| th.join();
+    }
+    for (0..n_workers) |wi| {
+        worker_threads[wi] = try std.Thread.spawn(.{}, downloadChunkWorker, .{&ctx});
+        spawned += 1;
+    }
+
+    var dl_tick: usize = 0;
+    while (ctx.workers_done.load(.acquire) < n_workers) {
+        Sleep(250);
+        dl_tick += 1;
+        const done = ctx.bytes_done.load(.acquire);
+        const dt = @max(0.05, @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds)) * 1e-9);
+        const session_bytes = done -| initial_done;
+        const speed_bps = @as(f64, @floatFromInt(session_bytes)) / dt;
+        const speed_mibs = speed_bps / (1024.0 * 1024.0);
+        const rem_bytes = total_bytes -| done;
+        const eta_s: u64 = if (speed_bps > 1024.0) @intFromFloat(@as(f64, @floatFromInt(rem_bytes)) / speed_bps) else 0;
+        ui.updateDownload(done, total_bytes, speed_mibs, eta_s, dl_tick);
+    }
+    for (worker_threads[0..spawned]) |*th| th.join();
+    out_file.close(io);
+    file_open = false;
+
+    if (ctx.failed.load(.acquire) != 0) {
+        ui.printErr("download failed for {s} (partial saved in {s}; re-run to resume)", .{ dest, part_path });
+        return error.DownloadFailed;
+    }
+
+    const total_dt = @max(0.05, @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds)) * 1e-9);
+    const avg_mibs = @as(f64, @floatFromInt(total_bytes -| initial_done)) / (total_dt * 1024.0 * 1024.0);
+    ui.finishDownload(total_bytes, avg_mibs, total_dt);
+
+    const part_z = try smp.alloc(u8, part_path.len + 1);
+    defer smp.free(part_z);
+    @memcpy(part_z[0..part_path.len], part_path);
+    part_z[part_path.len] = 0;
+
+    const dest_z = try smp.alloc(u8, dest.len + 1);
+    defer smp.free(dest_z);
+    @memcpy(dest_z[0..dest.len], dest);
+    dest_z[dest.len] = 0;
+
+    const parts_z = try smp.alloc(u8, parts_path.len + 1);
+    defer smp.free(parts_z);
+    @memcpy(parts_z[0..parts_path.len], parts_path);
+    parts_z[parts_path.len] = 0;
+
+    if (MoveFileExA(@ptrCast(part_z.ptr), @ptrCast(dest_z.ptr), 1) == 0) {
+        std.debug.print("error: failed to rename {s} -> {s}\n", .{ part_path, dest });
+        return error.DownloadFailed;
+    }
+    _ = DeleteFileA(@ptrCast(parts_z.ptr));
+}
 
 fn downloadFile(io: std.Io, dest: []const u8, url: []const u8, expected_bytes: u64, label: []const u8) !void {
     if (std.fs.path.dirname(dest)) |parent| {
@@ -118,20 +410,8 @@ fn downloadFile(io: std.Io, dest: []const u8, url: []const u8, expected_bytes: u
     if (std.Io.Dir.cwd().statFile(io, dest, .{})) |st| {
         if (expected_bytes > 0 and st.size == expected_bytes) return;
     } else |_| {}
-    std.debug.print("[download] {s} -> {s}\n", .{ label, dest });
-    var child = try std.process.spawn(io, .{
-        .argv = &.{ "curl.exe", "-L", "-C", "-", "--fail", "--progress-bar", "-o", dest, url },
-    });
-    const term = try child.wait(io);
-    switch (term) {
-        .exited => |code| {
-            if (code != 0) {
-                std.debug.print("error: curl.exe exited with code {d} while downloading {s}\n", .{ code, dest });
-                return error.DownloadFailed;
-            }
-        },
-        else => return error.DownloadFailed,
-    }
+    ui.printDownloadStart(label, dest);
+    try downloadFileParallel(io, dest, url, expected_bytes, default_download_threads);
 }
 
 fn fileExists(io: std.Io, path: []const u8) bool {
@@ -144,6 +424,7 @@ fn pullModels(io: std.Io, alloc: std.mem.Allocator, args: []const [:0]const u8, 
     var no_vision = false;
     var want_pi_lora = false;
     var want_dflash = false;
+    var threads: usize = default_download_threads;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const k = args[i];
@@ -157,8 +438,12 @@ fn pullModels(io: std.Io, alloc: std.mem.Allocator, args: []const [:0]const u8, 
             i += 1;
             if (i == args.len) return error.MissingOptionValue;
             dir = args[i];
+        } else if (eq(k, "--threads") or eq(k, "-j")) {
+            i += 1;
+            if (i == args.len) return error.MissingOptionValue;
+            threads = try std.fmt.parseInt(usize, args[i], 10);
         } else {
-            try out.print("Unknown pull option: {s}\nUsage: kestrel pull [--dir <path>] [--no-vision] [--pi-lora] [--dflash]\n", .{k});
+            try out.print("Unknown pull option: {s}\nUsage: kestrel pull [--dir <path>] [--threads <1..32>] [--no-vision] [--pi-lora] [--dflash]\n", .{k});
             try out.flush();
             return error.UnknownOption;
         }
@@ -166,19 +451,21 @@ fn pullModels(io: std.Io, alloc: std.mem.Allocator, args: []const [:0]const u8, 
 
     try std.Io.Dir.cwd().createDirPath(io, dir);
 
+    const files = &pull_files;
+
     var total_files: usize = 0;
-    for (pull_files) |f| {
+    for (files) |f| {
         if (no_vision and f.is_vision) continue;
         if (f.is_pi_lora and !want_pi_lora) continue;
         if (f.is_dflash and !want_dflash) continue;
         total_files += 1;
     }
 
-    try out.print("kestrel pull -> {s} ({d} files)\n\n", .{ dir, total_files });
+    try out.print("\n{s}kestrel pull{s}  {s}·{s}  {s}{s}\\{s}  {s}·  {d} files · {d} threads{s}\n\n", .{ ui.a(ui.bcyn), ui.a(ui.rst), ui.a(ui.gry), ui.a(ui.rst), ui.a(ui.wht), dir, ui.a(ui.rst), ui.a(ui.gry), total_files, @max(@as(usize, 1), @min(@as(usize, 32), threads)), ui.a(ui.rst) });
     try out.flush();
 
     var idx: usize = 0;
-    for (pull_files) |f| {
+    for (files) |f| {
         if (no_vision and f.is_vision) continue;
         if (f.is_pi_lora and !want_pi_lora) continue;
         if (f.is_dflash and !want_dflash) continue;
@@ -190,52 +477,25 @@ fn pullModels(io: std.Io, alloc: std.mem.Allocator, args: []const [:0]const u8, 
         }
 
         if (std.Io.Dir.cwd().statFile(io, dest, .{})) |st| {
-            if (f.expected_bytes > 0 and st.size == f.expected_bytes) {
-                try out.print("[{d}/{d}] {s} — already downloaded ({d:.2} GiB), skipping.\n", .{
-                    idx,
-                    total_files,
-                    f.name,
-                    @as(f64, @floatFromInt(st.size)) / (1024.0 * 1024.0 * 1024.0),
+            if ((f.expected_bytes > 0 and st.size == f.expected_bytes) or (f.expected_bytes == 0 and f.min_bytes > 0 and st.size >= f.min_bytes)) {
+                try out.print("  {s}✓{s} {s}[{d}/{d}]{s} {s}{s}{s}  {s}·  already downloaded ({d:.2} GiB){s}\n", .{
+                    ui.a(ui.bgrn), ui.a(ui.rst), ui.a(ui.gry), idx, total_files, ui.a(ui.rst),
+                    ui.a(ui.wht), f.name, ui.a(ui.rst), ui.a(ui.gry),
+                    @as(f64, @floatFromInt(st.size)) / (1024.0 * 1024.0 * 1024.0), ui.a(ui.rst),
                 });
                 try out.flush();
                 continue;
-            } else if (st.size > 0) {
-                try out.print("[{d}/{d}] {s} — {s} (resuming from {d:.1} MiB)\n", .{
-                    idx,
-                    total_files,
-                    f.name,
-                    f.label,
-                    @as(f64, @floatFromInt(st.size)) / (1024.0 * 1024.0),
-                });
-            } else {
-                try out.print("[{d}/{d}] {s} — {s}\n", .{ idx, total_files, f.name, f.label });
             }
-        } else |_| {
-            try out.print("[{d}/{d}] {s} — {s}\n", .{ idx, total_files, f.name, f.label });
-        }
-        try out.flush();
+        } else |_| {}
 
-        var child = try std.process.spawn(io, .{
-            .argv = &.{ "curl.exe", "-L", "-C", "-", "--fail", "--progress-bar", "-o", dest, f.url },
-        });
-        const term = try child.wait(io);
-        switch (term) {
-            .exited => |code| {
-                if (code != 0) {
-                    std.debug.print("error: curl.exe exited with code {d} while downloading {s}\n", .{ code, f.name });
-                    return error.DownloadFailed;
-                }
-            },
-            else => {
-                std.debug.print("error: curl.exe terminated abnormally while downloading {s}\n", .{f.name});
-                return error.DownloadFailed;
-            },
-        }
+        try out.print("  {s}↓{s} {s}[{d}/{d}]{s} {s}{s}{s}  {s}·  {s}{s}\n", .{ ui.a(ui.bcyn), ui.a(ui.rst), ui.a(ui.gry), idx, total_files, ui.a(ui.rst), ui.a(ui.wht), f.name, ui.a(ui.rst), ui.a(ui.gry), f.label, ui.a(ui.rst) });
+        try out.flush();
+        try downloadFileParallel(io, dest, f.url, f.expected_bytes, threads);
         try out.writeAll("\n");
         try out.flush();
     }
 
-    try out.print("All files ready in {s}\\. Start the server with:\n  kestrel serve\n", .{dir});
+    try out.print("\n  {s}✓{s} {s}Ready in {s}\\{s}  {s}·  start with{s} {s}kestrel serve --mtp{s}\n", .{ ui.a(ui.bgrn), ui.a(ui.rst), ui.a(ui.wht), dir, ui.a(ui.rst), ui.a(ui.gry), ui.a(ui.rst), ui.a(ui.bcyn), ui.a(ui.rst) });
     try out.flush();
 }
 
@@ -245,6 +505,8 @@ const Options = struct {
     mmproj: ?[]const u8 = null,
     dflash: ?[]const u8 = null,
     dflash_k: usize = 4,
+    mtp: bool = false,
+    mtp_k: usize = 3,
     loras: [8][]const u8 = undefined,
     n_loras: usize = 0,
     pi_lora: bool = false,
@@ -266,7 +528,7 @@ const Options = struct {
     l2_ram_gb: ?usize = null,
     vram_cap_mb: usize = 0,
     gpu_index: ?usize = null,
-    kv_mode: sealkv.Mode = .k4v4,
+    kv_mode: ?sealkv.Mode = null,
     profile: bool = false,
     batched_decode_opt: ?bool = null,
     top: usize = 10,
@@ -321,6 +583,8 @@ const Options = struct {
             } else if (eq(k, "--128k")) {
                 opt.bench_full = false;
                 opt.prompt_tokens = 131072;
+            } else if (eq(k, "--mtp")) {
+                opt.mtp = true;
             } else if (eq(k, "--dflash")) {
                 if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "--")) {
                     i += 1;
@@ -339,7 +603,10 @@ const Options = struct {
                 } else if (eq(k, "--pi-lora-scale")) {
                     opt.pi_lora = true;
                     opt.pi_lora_scale = try std.fmt.parseFloat(f32, v);
-                } else if (eq(k, "--dflash-k")) opt.dflash_k = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--prompt")) opt.prompt = v else if (eq(k, "--prompt-tokens")) {
+                } else if (eq(k, "--dflash-k")) opt.dflash_k = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--mtp-k")) {
+                    opt.mtp = true;
+                    opt.mtp_k = try std.fmt.parseInt(usize, v, 10);
+                } else if (eq(k, "--prompt")) opt.prompt = v else if (eq(k, "--prompt-tokens")) {
                     opt.bench_full = false;
                     opt.prompt_tokens = try std.fmt.parseInt(usize, v, 10);
                 } else if (eq(k, "--preset")) {
@@ -366,22 +633,17 @@ fn infer(init: std.process.Init, command: []const u8, opt_in: Options, out: *std
     const alloc = std.heap.smp_allocator;
     var opt = opt_in;
     if (opt.model.len == 0 and opt.ple.len == 0) {
+        // Auto-detect Ora 3.5bpw weights only (all legacy ISTA-DASLab / Unsloth files are ignored).
         if (fileExists(io, auto_model_path) and fileExists(io, auto_ple_path)) {
             opt.model = auto_model_path;
             opt.ple = auto_ple_path;
-            if (opt.mmproj == null) {
-                if (fileExists(io, auto_mmproj_path)) opt.mmproj = auto_mmproj_path else if (fileExists(io, legacy_mmproj_path)) opt.mmproj = legacy_mmproj_path;
-            }
-        } else if (fileExists(io, legacy_model_path) and fileExists(io, legacy_ple_path)) {
-            opt.model = legacy_model_path;
-            opt.ple = legacy_ple_path;
-            if (opt.mmproj == null) {
-                if (fileExists(io, auto_mmproj_path)) opt.mmproj = auto_mmproj_path else if (fileExists(io, legacy_mmproj_path)) opt.mmproj = legacy_mmproj_path;
+            if (opt.mmproj == null and fileExists(io, auto_mmproj_path)) {
+                opt.mmproj = auto_mmproj_path;
             }
         }
     }
     if (opt.model.len == 0 or opt.ple.len == 0) {
-        std.debug.print("No model specified. Run `kestrel pull` first or pass --model and --ple.\n", .{});
+        ui.printErr("no model found. Run `kestrel pull` first, or pass --model and --ple.", .{});
         return error.MissingModelPath;
     }
     if ((eq(command, "run") or eq(command, "logits")) and opt.prompt == null) return error.MissingPrompt;
@@ -391,7 +653,7 @@ fn infer(init: std.process.Init, command: []const u8, opt_in: Options, out: *std
     defer if (pi_spec_owned) |p| alloc.free(p);
     if (opt.pi_lora) {
         if (!fileExists(io, lora_mod.pi_lora_path)) {
-            try downloadFile(io, lora_mod.pi_lora_path, lora_mod.pi_lora_url, lora_mod.pi_lora_expected_bytes, "Pi-Agent v2 LoRA F16 (~84.6 MiB)");
+            try downloadFile(io, lora_mod.pi_lora_path, lora_mod.pi_lora_url, lora_mod.pi_lora_expected_bytes, "AtomicChat Pi-LoRA F16 (~201 KiB)");
         }
         if (@abs(opt.pi_lora_scale - 1.0) > 1e-6) {
             pi_spec_owned = try std.fmt.allocPrint(alloc, "{s}:{d:.4}", .{ lora_mod.pi_lora_path, opt.pi_lora_scale });
@@ -423,7 +685,7 @@ fn infer(init: std.process.Init, command: []const u8, opt_in: Options, out: *std
     const lock = try InstanceLock.acquire();
     defer lock.release();
     const load_begin = std.Io.Clock.awake.now(io);
-    const reserve_df: usize = if (opt.dflash != null) 260 else 0;
+    const reserve_df: usize = if (opt.dflash != null) 260 else if (opt.mtp) 96 else 0;
     const engine = try Engine.initExLora(io, alloc, opt.model, opt.ple, opt.context, opt.experts, opt.pin, opt.usm, opt.l2_ram_gb, opt.vram_cap_mb, reserve_df, opt.gpu_index, opt.kv_mode, lora_specs_buf[0..n_lora_specs]);
     defer engine.deinit();
     engine.qsa_gpu = opt.gpu_qsa;
@@ -442,18 +704,36 @@ fn infer(init: std.process.Init, command: []const u8, opt_in: Options, out: *std
     engine.setRamCapGb(opt.ram_cap_gb);
     if (opt.mmproj) |mp| {
         engine.vision = try @import("vision.zig").Vision.init(io, alloc, mp, &engine.device);
-        std.debug.print("vision encoder loaded (GPU-accelerated): {s}\n", .{mp});
     }
     if (opt.dflash) |dfp| {
         engine.dflash_k = @max(2, @min(opt.dflash_k, 8));
         try engine.loadDflash(dfp);
+    } else if (opt.mtp) {
+        const ok = try engine.enableMtp(opt.mtp_k);
+        if (!ok) {
+            ui.printWarn("--mtp requested, but pack has no blk.40 MTP weights; using standard decode", .{});
+        }
     }
-    std.debug.print("kestrel / {s} | GPU {d:.1} MiB accounted / {d:.0} MiB VRAM | {d} expert slots | load {d:.1}s\n", .{
-        engine.kv_mode.name(),
-        @as(f64, @floatFromInt(engine.device.vram)) / (1024 * 1024),
-        @as(f64, @floatFromInt(engine.device.driver.vram_total_bytes)) / (1024 * 1024),
-        engine.expert_slots,
-        generate.seconds(io, load_begin),
+    ui.printStartupCard(.{
+        .version = bench_mod.version,
+        .model_name = "Qwen4-35B-A3B-Ora-3.5bpw",
+        .gpu_name = std.mem.sliceTo(&engine.device.driver.props.name, 0),
+        .vram_used_mib = @as(f64, @floatFromInt(engine.device.vram)) / (1024.0 * 1024.0),
+        .vram_total_mib = @as(f64, @floatFromInt(engine.device.driver.vram_total_bytes)) / (1024.0 * 1024.0),
+        .kv_mode = engine.kv_mode.name(),
+        .ctx = engine.context,
+        .l1_slots = engine.expert_slots,
+        .l2_slots = if (engine.l2_ready) engine.l2_cache.capacity else 0,
+        .total_experts = g.layers * g.experts,
+        .l2_ram_gib = if (engine.l2_ready) @as(f64, @floatFromInt(engine.l2_cache.pool_bytes)) / (1024.0 * 1024.0 * 1024.0) else 0.0,
+        .ple_mib = engine.ple_cache.data.len / (1024 * 1024),
+        .has_vision = engine.vision != null,
+        .has_mtp = engine.mtp != null,
+        .mtp_k = engine.mtp_k,
+        .has_dflash = engine.dflash != null,
+        .dflash_k = engine.dflash_k,
+        .lora_count = n_lora_specs,
+        .load_secs = generate.seconds(io, load_begin),
     });
     if (eq(command, "verify")) {
         const test_text = opt.prompt orelse "The capital of France is Paris. In mathematics, the Pythagorean theorem states that a^2 + b^2 = c^2 for any right triangle.";
@@ -478,9 +758,12 @@ fn infer(init: std.process.Init, command: []const u8, opt_in: Options, out: *std
                     n2 += @as(f64, b_val) * @as(f64, b_val);
                 }
                 const cos = if (n1 > 0 and n2 > 0) dot / (@sqrt(n1) * @sqrt(n2)) else 0.0;
-                try w.print("[verify:{s}] tok={d} | max_diff={d:.4} | cos={d:.6} | top1 {d} vs {d} ({s}) | {s}\n", .{
-                    label, n_tok, max_diff, cos, r_top, g_top, words[g_top],
-                    if (cos > 0.999 and r_top == g_top) "PASS" else "MISMATCH",
+                const ok = cos > 0.999 and r_top == g_top;
+                try w.print("  {s}{s}{s} {s}{s:<14}{s}  cos {s}{d:.6}{s}  {s}·  max_diff {d:.4}  ·  {d} tok  ·  top1 {s}{s}\n", .{
+                    ui.a(if (ok) ui.bgrn else ui.bred), if (ok) "✓" else "✕", ui.a(ui.rst),
+                    ui.a(ui.wht), label, ui.a(ui.rst),
+                    ui.a(if (ok) ui.bgrn else ui.bred), cos, ui.a(ui.rst),
+                    ui.a(ui.gry), max_diff, n_tok, words[g_top], ui.a(ui.rst),
                 });
             }
         };
@@ -547,13 +830,14 @@ fn infer(init: std.process.Init, command: []const u8, opt_in: Options, out: *std
                 return if (n1 > 0 and n2 > 0) dot / (@sqrt(n1) * @sqrt(n2)) else 0.0;
             }
         }.calc;
-        try out.print("[verify:diag] L0(GDN) hc_in={d:.6} attn={d:.6} moe_out={d:.6} | L3(QSA) hc_in={d:.6} attn={d:.6} moe_out={d:.6}\n", .{
+        try out.print("  {s}·{s} {s}L0(GDN) hc={d:.6} attn={d:.6} moe={d:.6}  ·  L3(QSA) hc={d:.6} attn={d:.6} moe={d:.6}{s}\n", .{ ui.a(ui.gry), ui.a(ui.rst), ui.a(ui.gry),
             cos_fn(&d_gpu.hc_in[0], &d_hyb.hc_in[0]),
             cos_fn(&d_gpu.attn[0], &d_hyb.attn[0]),
             cos_fn(&d_gpu.moe[0], &d_hyb.moe[0]),
             cos_fn(&d_gpu.hc_in[1], &d_hyb.hc_in[1]),
             cos_fn(&d_gpu.attn[1], &d_hyb.attn[1]),
             cos_fn(&d_gpu.moe[1], &d_hyb.moe[1]),
+            ui.a(ui.rst),
         });
 
         try out.flush();
@@ -613,34 +897,107 @@ fn infer(init: std.process.Init, command: []const u8, opt_in: Options, out: *std
     if (opt.presence_penalty) |v| run_cfg.presence_penalty = v;
     run_cfg.cjk_guard = opt.cjk_guard orelse .auto;
     if (run_cfg.cjk_guard == .auto) run_cfg.ban_cjk = !tok.textRequestsCjk(text);
-    const result = try generate.runEx(io, engine, alloc, input, opt.new_tokens orelse 32, run_cfg, null);
-    defer result.deinit(alloc);
-    try out.print("{s}\n", .{result.text});
-    const transitions = result.generated -| 1;
-    std.debug.print("prefill {d} tokens in {d:.3}s ({d:.2} tok/s) | decode {d} transitions in {d:.3}s ({d:.2} tok/s) | expert hits {d:.2}% | launches {d} syncs {d} | {s}\n", .{
-        result.input_tokens,                                                result.prefill_secs,
-        @as(f64, @floatFromInt(result.input_tokens)) / result.prefill_secs, transitions,
-        result.decode_secs,                                                 @as(f64, @floatFromInt(transitions)) / result.decode_secs,
-        100 * result.cache_hit_rate,                                        engine.device.launches,
-        engine.device.syncs,                                                result.reason,
+    const RunStream = struct {
+        out: *std.Io.Writer,
+        in_think: bool,
+        started: bool = false,
+        skip_leading_ws: bool = false,
+
+        fn onPiece(ctx: *anyopaque, piece: []const u8) anyerror!void {
+            if (piece.len == 0) return;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.started) {
+                self.started = true;
+                ui.clearLine();
+                try self.out.writeAll("\n");
+                if (self.in_think) {
+                    try self.out.print("{s}think{s}\n{s}", .{ ui.a(ui.cyn), ui.a(ui.rst), ui.a(ui.gry) });
+                }
+            }
+            if (self.in_think) {
+                if (std.mem.indexOf(u8, piece, "</think>")) |pos| {
+                    if (pos > 0) try self.out.writeAll(piece[0..pos]);
+                    try self.out.print("{s}\n\n", .{ui.a(ui.rst)});
+                    self.in_think = false;
+                    const after = std.mem.trimStart(u8, piece[pos + "</think>".len ..], " \r\n\t");
+                    if (after.len > 0) {
+                        try self.out.writeAll(after);
+                    } else {
+                        self.skip_leading_ws = true;
+                    }
+                    try self.out.flush();
+                    return;
+                }
+            } else if (self.skip_leading_ws) {
+                const trimmed = std.mem.trimStart(u8, piece, " \r\n\t");
+                if (trimmed.len == 0) return;
+                self.skip_leading_ws = false;
+                try self.out.writeAll(trimmed);
+                try self.out.flush();
+                return;
+            }
+            try self.out.writeAll(piece);
+            try self.out.flush();
+        }
+    };
+    var stream_ctx: RunStream = .{
+        .out = out,
+        .in_think = opt.thinking and !opt.raw,
+    };
+    const result = try generate.runEx(io, engine, alloc, input, opt.new_tokens orelse 32, run_cfg, .{
+        .ctx = &stream_ctx,
+        .on_piece = RunStream.onPiece,
     });
+    defer result.deinit(alloc);
+    if (stream_ctx.in_think) try out.writeAll(ui.a(ui.rst));
+    try out.writeAll("\n\n");
+    try out.flush();
+    ui.printTurnDone(
+        result.input_tokens,
+        result.reused_tokens,
+        result.prefill_secs,
+        result.generated,
+        result.decode_secs,
+        result.spec_al,
+        0,
+        result.reason,
+    );
 }
 
 pub fn main(init: std.process.Init) !void {
+    ui.init();
     const io = init.io;
     const alloc = init.arena.allocator();
     const args = try init.minimal.args.toSlice(alloc);
     var stdout = std.Io.File.stdout().writer(io, &.{});
     const out = &stdout.interface;
     const command = if (args.len > 1) args[1] else "help";
-    if (std.mem.eql(u8, command, "probe") and args.len == 2) {
+    if (eq(command, "version") or eq(command, "--version") or eq(command, "-V")) {
+        try out.print("{s}kestrel{s} {s}{s}{s}\n", .{ ui.a(ui.bld), ui.a(ui.rst), ui.a(ui.bcyn), bench_mod.version, ui.a(ui.rst) });
+        try out.flush();
+        return;
+    } else if (std.mem.eql(u8, command, "probe") and args.len == 2) {
         try gpu.probe(out);
     } else if (std.mem.eql(u8, command, "pull")) {
         try pullModels(io, alloc, args[2..], out);
+    } else if (std.mem.eql(u8, command, "download") and args.len >= 4) {
+        var dl_threads: usize = default_download_threads;
+        var di: usize = 4;
+        while (di < args.len) : (di += 1) {
+            if ((eq(args[di], "--threads") or eq(args[di], "-j")) and di + 1 < args.len) {
+                di += 1;
+                dl_threads = try std.fmt.parseInt(usize, args[di], 10);
+            } else {
+                return error.UnknownOption;
+            }
+        }
+        try out.print("Downloading {s} -> {s} ({d} threads)...\n", .{ args[2], args[3], dl_threads });
+        try out.flush();
+        try downloadFileParallel(io, args[3], args[2], 0, dl_threads);
     } else if (std.mem.eql(u8, command, "inspect") and args.len == 4) {
         try pack.inspect(io, alloc, args[2], args[3], out);
     } else if (std.mem.eql(u8, command, "pack") and args.len >= 5) {
-        var emode: pack.ExpertMode = .q4;
+        var emode: pack.ExpertMode = .compact;
         var lora_spec: ?[]const u8 = null;
         var i: usize = 5;
         while (i < args.len) : (i += 2) {
@@ -705,53 +1062,29 @@ pub fn main(init: std.process.Init) !void {
         return;
     } else if (std.mem.eql(u8, command, "run") or std.mem.eql(u8, command, "serve") or std.mem.eql(u8, command, "bench") or std.mem.eql(u8, command, "logits") or std.mem.eql(u8, command, "verify")) {
         const opt = Options.parse(args[2..]) catch |err| {
-            try out.writeAll("Invalid run/serve options. Run `kestrel help` for usage.\n");
+            try out.writeAll("Invalid options. Run `kestrel help` to see available flags.\n");
             try out.flush();
             return err;
         };
         try infer(init, command, opt, out);
     } else {
-        try out.writeAll(
-            "kestrel — Native Intel Arc (Level Zero / Xe2) + AVX2 engine for Qwen4-35B-A3B\n\n" ++
-                "Commands:\n" ++
-                "  pull [--dir <path>] [--no-vision] [--pi-lora] [--dflash]\n" ++
-                "                                                  Download pre-packed model + PLE + vision (+ optional LoRA / DFlash2)\n" ++
-                "  serve [--model <pack> --ple <ple>] [options]    Start OpenAI-compatible HTTP/SSE server (auto-uses .\\models\\)\n" ++
-                "  run   [--model <pack> --ple <ple>] --prompt <t> Single-shot CLI generation\n" ++
-                "  verify [--model <pack> --ple <ple>]             Verify GPU vs CPU math parity\n" ++
-                "  bench [--16k|--32k|--64k|--128k|--full] [--preset <16k|32k|64k|128k|full>] [--tokens 512]\n" ++
-                "                                                  Hardware benchmark (default: 16K prompt + 512 decode; saves to BENCHMARKS.md)\n" ++
-                "  pack <trunk.gguf> <ple.gguf> <out.kestrel> [--experts q4|q8|keep] [--lora <lora.gguf>[:scale]]\n" ++
-                "                                                  Pack GGUF for Xe2/ACM + Direct I/O (default MSE-refined q4)\n" ++
-                "  apply-lora <trunk.gguf> <pack.kestrel> <lora.gguf>[:scale]\n" ++
-                "                                                  Merge a GGUF LoRA cleanly into an existing .kestrel file\n" ++
-                "  probe                                           List Intel Arc Level Zero devices\n" ++
-                "  syncbench --model <pack> --ple <ple>            Per-matrix bandwidth microbenchmark\n\n" ++
-                "Common Options (serve / run):\n" ++
-                "  --mmproj <mmproj-BF16.gguf>  Enable GPU-accelerated 768px Vision encoder (auto-detected in .\\models\\)\n" ++
-                "  --ctx <tokens>               Context window (auto: 131072 on 10 GB B570, 196608 [192K] on 12+ GB or --kv k2v2)\n" ++
-                "  --kv <k4v4|k4v2|k2v2>        SealKV CPTC KV cache mode (default: k4v4 for best quality; k4v2/k2v2 save VRAM)\n" ++
-                "  --gpu <index>                Select Intel GPU index from `kestrel probe` (default auto discrete)\n" ++
-                "  --vram-cap-mb <MiB>          WDDM VRAM cap (0 = auto-scaled to GPU VRAM)\n" ++
-                "  --l2-ram-gb <GiB>            Max RAM for L2 expert cache (auto: 16 on 10 GB, 14 on 12+ GB)\n" ++
-                "  --think-budget <tokens>      Cap thinking tokens cleanly with </think> (also per-request JSON)\n" ++
-                "  --port <port>                HTTP listen port (default 8080)\n" ++
-                "  --profile                    Print per-op decode & prefill timing\n" ++
-                "  --temp / --think-temp / --top-p / --top-k / --min-p / --presence-penalty\n" ++
-                "                               Override sampling (thinking defaults: 0.9 in <think>, 0.6 output)\n" ++
-                "  --cjk-guard <auto|on|off>    Hard sampler-side Hanzi/CJK bleed guard (default: auto; --no-cjk-guard = off)\n" ++
-                "  --lora <path>[:scale]        Dynamically merge a GGUF or PEFT safetensors LoRA in VRAM (0% decode overhead; repeatable)\n" ++
-                "  --pi-lora                    Enable default Qwen4-35B-A3B Pi-Agent v2 LoRA (auto-downloads 85 MiB if missing)\n" ++
-                "  --pi-lora-scale <float>      Enable Pi-Agent v2 LoRA with custom scale (default 1.0)\n" ++
-                "  --dflash [dir|safetensors]   Enable DFlash2 lossless speculative decoding (auto-uses/downloads models\\dflash2)\n" ++
-                "  --dflash-k <2..8>            DFlash2 block verification width (default 4; 4–6 recommended on 12 GB, 8 on 24+ GB)\n",
-        );
+        try ui.printHelp(out, bench_mod.version);
         try out.flush();
         if (!std.mem.eql(u8, command, "help") and !std.mem.eql(u8, command, "--help") and !std.mem.eql(u8, command, "-h"))
             return error.InvalidArguments;
     }
     try out.flush();
 }
+test "Ora 3.5bpw pack, AtomicChat Pi-LoRA, and MTP option defaults" {
+    try std.testing.expectEqualStrings("Qwen4-35B-A3B-Ora-3.5bpw.kestrel", pull_files[0].name);
+    try std.testing.expectEqualStrings("Qwen4-35B-A3B-Ora-3.5bpw-00002-of-00002.gguf", pull_files[1].name);
+    try std.testing.expectEqualStrings("mmproj-Qwen4-35B-A3B-BF16.gguf", pull_files[2].name);
+    try std.testing.expectEqual(@as(u64, 205_792), lora_mod.pi_lora_expected_bytes);
+    const opt_default = Options{};
+    try std.testing.expect(!opt_default.mtp);
+    try std.testing.expectEqual(@as(usize, 3), opt_default.mtp_k);
+}
+
 test "InstanceLock prevents concurrent kestrel GPU engine instances" {
     const first = try InstanceLock.acquire();
     defer first.release();
@@ -777,4 +1110,5 @@ test {
     _ = @import("sparse.zig");
     _ = @import("qsa.zig");
     _ = @import("expert_cache.zig");
+    _ = @import("ui.zig");
 }

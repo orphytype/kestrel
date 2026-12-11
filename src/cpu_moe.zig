@@ -102,74 +102,54 @@ pub const Pool = struct {
                 const up_raw = me.layout.matrix(me.slot_bytes, 1);
                 const g_rb: usize = @intCast(me.layout.codec[0].rowBytes(g.hidden));
                 const u_rb: usize = @intCast(me.layout.codec[1].rowBytes(g.hidden));
-                if (me.layout.codec[0] == .q4_xe2 and me.layout.codec[1] == .q4_xe2) {
+                const c0 = me.layout.codec[0];
+                const c1 = me.layout.codec[1];
+                const c0_fast = (c0 == .q4_xe2 or c0 == .iq3_s or c0 == .iq3_xxs);
+                const c1_fast = (c1 == .q4_xe2 or c1 == .iq3_s or c1 == .iq3_xxs);
+                if (c0_fast and c1_fast) {
                     var gbuf: [g.feed_forward]f32 = undefined;
                     var r = r0;
                     while (r + 3 < r1) : (r += 4) {
-                        const gv4 = quant.dot4RowsQ4Xe2Avx2(
-                            gate_raw[r * g_rb ..][0..g_rb],
-                            gate_raw[(r + 1) * g_rb ..][0..g_rb],
-                            gate_raw[(r + 2) * g_rb ..][0..g_rb],
-                            gate_raw[(r + 3) * g_rb ..][0..g_rb],
-                            &self.xq,
-                            g.hidden / 32,
-                        );
+                        const gv4 = switch (c0) {
+                            .q4_xe2 => quant.dot4RowsQ4Xe2Avx2(gate_raw[r * g_rb ..][0..g_rb], gate_raw[(r + 1) * g_rb ..][0..g_rb], gate_raw[(r + 2) * g_rb ..][0..g_rb], gate_raw[(r + 3) * g_rb ..][0..g_rb], &self.xq, g.hidden / 32),
+                            .iq3_s => quant.dot4RowsIq3sAvx2(gate_raw[r * g_rb ..][0..g_rb], gate_raw[(r + 1) * g_rb ..][0..g_rb], gate_raw[(r + 2) * g_rb ..][0..g_rb], gate_raw[(r + 3) * g_rb ..][0..g_rb], &self.xq, g.hidden / 32),
+                            .iq3_xxs => quant.dot4RowsIq3xxsAvx2(gate_raw[r * g_rb ..][0..g_rb], gate_raw[(r + 1) * g_rb ..][0..g_rb], gate_raw[(r + 2) * g_rb ..][0..g_rb], gate_raw[(r + 3) * g_rb ..][0..g_rb], &self.xq, g.hidden / 32),
+                            else => unreachable,
+                        };
                         gbuf[r - r0] = ops.silu(gv4[0]);
                         gbuf[r + 1 - r0] = ops.silu(gv4[1]);
                         gbuf[r + 2 - r0] = ops.silu(gv4[2]);
                         gbuf[r + 3 - r0] = ops.silu(gv4[3]);
                     }
-                    while (r + 1 < r1) : (r += 2) {
-                        const gv2 = quant.dot2RowsQ4Xe2Avx2(
-                            gate_raw[r * g_rb ..][0..g_rb],
-                            gate_raw[(r + 1) * g_rb ..][0..g_rb],
-                            &self.xq,
-                            g.hidden / 32,
-                        );
-                        gbuf[r - r0] = ops.silu(gv2[0]);
-                        gbuf[r + 1 - r0] = ops.silu(gv2[1]);
-                    }
-                    if (r < r1) {
+                    while (r < r1) : (r += 1) {
                         var gv: [12]f32 = undefined;
-                        quant.dotRowQ8BatchAvx2(.q4_xe2, gate_raw[r * g_rb ..][0..g_rb], &self.xq, g.hidden / 32, 1, &gv);
+                        quant.dotRowQ8BatchAvx2(c0, gate_raw[r * g_rb ..][0..g_rb], &self.xq, g.hidden / 32, 1, &gv);
                         gbuf[r - r0] = ops.silu(gv[0]);
                     }
                     r = r0;
                     while (r + 3 < r1) : (r += 4) {
-                        const uv4 = quant.dot4RowsQ4Xe2Avx2(
-                            up_raw[r * u_rb ..][0..u_rb],
-                            up_raw[(r + 1) * u_rb ..][0..u_rb],
-                            up_raw[(r + 2) * u_rb ..][0..u_rb],
-                            up_raw[(r + 3) * u_rb ..][0..u_rb],
-                            &self.xq,
-                            g.hidden / 32,
-                        );
+                        const uv4 = switch (c1) {
+                            .q4_xe2 => quant.dot4RowsQ4Xe2Avx2(up_raw[r * u_rb ..][0..u_rb], up_raw[(r + 1) * u_rb ..][0..u_rb], up_raw[(r + 2) * u_rb ..][0..u_rb], up_raw[(r + 3) * u_rb ..][0..u_rb], &self.xq, g.hidden / 32),
+                            .iq3_s => quant.dot4RowsIq3sAvx2(up_raw[r * u_rb ..][0..u_rb], up_raw[(r + 1) * u_rb ..][0..u_rb], up_raw[(r + 2) * u_rb ..][0..u_rb], up_raw[(r + 3) * u_rb ..][0..u_rb], &self.xq, g.hidden / 32),
+                            .iq3_xxs => quant.dot4RowsIq3xxsAvx2(up_raw[r * u_rb ..][0..u_rb], up_raw[(r + 1) * u_rb ..][0..u_rb], up_raw[(r + 2) * u_rb ..][0..u_rb], up_raw[(r + 3) * u_rb ..][0..u_rb], &self.xq, g.hidden / 32),
+                            else => unreachable,
+                        };
                         self.hidden[mi][r] = gbuf[r - r0] * uv4[0];
                         self.hidden[mi][r + 1] = gbuf[r + 1 - r0] * uv4[1];
                         self.hidden[mi][r + 2] = gbuf[r + 2 - r0] * uv4[2];
                         self.hidden[mi][r + 3] = gbuf[r + 3 - r0] * uv4[3];
                     }
-                    while (r + 1 < r1) : (r += 2) {
-                        const uv2 = quant.dot2RowsQ4Xe2Avx2(
-                            up_raw[r * u_rb ..][0..u_rb],
-                            up_raw[(r + 1) * u_rb ..][0..u_rb],
-                            &self.xq,
-                            g.hidden / 32,
-                        );
-                        self.hidden[mi][r] = gbuf[r - r0] * uv2[0];
-                        self.hidden[mi][r + 1] = gbuf[r + 1 - r0] * uv2[1];
-                    }
-                    if (r < r1) {
+                    while (r < r1) : (r += 1) {
                         var uv: [12]f32 = undefined;
-                        quant.dotRowQ8BatchAvx2(.q4_xe2, up_raw[r * u_rb ..][0..u_rb], &self.xq, g.hidden / 32, 1, &uv);
+                        quant.dotRowQ8BatchAvx2(c1, up_raw[r * u_rb ..][0..u_rb], &self.xq, g.hidden / 32, 1, &uv);
                         self.hidden[mi][r] = gbuf[r - r0] * uv[0];
                     }
                 } else {
                     var gv: [12]f32 = undefined;
                     var uv: [12]f32 = undefined;
                     for (r0..r1) |r| {
-                        quant.dotRowQ8BatchAvx2(me.layout.codec[0], gate_raw[r * g_rb ..][0..g_rb], &self.xq, g.hidden / 32, 1, &gv);
-                        quant.dotRowQ8BatchAvx2(me.layout.codec[1], up_raw[r * u_rb ..][0..u_rb], &self.xq, g.hidden / 32, 1, &uv);
+                        quant.dotRowQ8BatchAvx2(c0, gate_raw[r * g_rb ..][0..g_rb], &self.xq, g.hidden / 32, 1, &gv);
+                        quant.dotRowQ8BatchAvx2(c1, up_raw[r * u_rb ..][0..u_rb], &self.xq, g.hidden / 32, 1, &uv);
                         self.hidden[mi][r] = ops.silu(gv[0]) * uv[0];
                     }
                 }
@@ -188,39 +168,28 @@ pub const Pool = struct {
                 const dn_raw = me.layout.matrix(me.slot_bytes, 2);
                 const d_rb: usize = @intCast(me.layout.codec[2].rowBytes(g.feed_forward));
                 const sc = me.scale;
-                if (me.layout.codec[2] == .q4_xe2) {
+                const c2 = me.layout.codec[2];
+                if (c2 == .q4_xe2 or c2 == .iq3_s or c2 == .iq3_xxs) {
                     var r = r0;
                     while (r + 3 < r1) : (r += 4) {
-                        const dv4 = quant.dot4RowsQ4Xe2Avx2(
-                            dn_raw[r * d_rb ..][0..d_rb],
-                            dn_raw[(r + 1) * d_rb ..][0..d_rb],
-                            dn_raw[(r + 2) * d_rb ..][0..d_rb],
-                            dn_raw[(r + 3) * d_rb ..][0..d_rb],
-                            &self.hq[mi],
-                            g.feed_forward / 32,
-                        );
+                        const dv4 = switch (c2) {
+                            .q4_xe2 => quant.dot4RowsQ4Xe2Avx2(dn_raw[r * d_rb ..][0..d_rb], dn_raw[(r + 1) * d_rb ..][0..d_rb], dn_raw[(r + 2) * d_rb ..][0..d_rb], dn_raw[(r + 3) * d_rb ..][0..d_rb], &self.hq[mi], g.feed_forward / 32),
+                            .iq3_s => quant.dot4RowsIq3sAvx2(dn_raw[r * d_rb ..][0..d_rb], dn_raw[(r + 1) * d_rb ..][0..d_rb], dn_raw[(r + 2) * d_rb ..][0..d_rb], dn_raw[(r + 3) * d_rb ..][0..d_rb], &self.hq[mi], g.feed_forward / 32),
+                            .iq3_xxs => quant.dot4RowsIq3xxsAvx2(dn_raw[r * d_rb ..][0..d_rb], dn_raw[(r + 1) * d_rb ..][0..d_rb], dn_raw[(r + 2) * d_rb ..][0..d_rb], dn_raw[(r + 3) * d_rb ..][0..d_rb], &self.hq[mi], g.feed_forward / 32),
+                            else => unreachable,
+                        };
                         self.out[r] += dv4[0] * sc;
                         self.out[r + 1] += dv4[1] * sc;
                         self.out[r + 2] += dv4[2] * sc;
                         self.out[r + 3] += dv4[3] * sc;
                     }
-                    while (r + 1 < r1) : (r += 2) {
-                        const dv2 = quant.dot2RowsQ4Xe2Avx2(
-                            dn_raw[r * d_rb ..][0..d_rb],
-                            dn_raw[(r + 1) * d_rb ..][0..d_rb],
-                            &self.hq[mi],
-                            g.feed_forward / 32,
-                        );
-                        self.out[r] += dv2[0] * sc;
-                        self.out[r + 1] += dv2[1] * sc;
-                    }
-                    if (r < r1) {
-                        quant.dotRowQ8BatchAvx2(.q4_xe2, dn_raw[r * d_rb ..][0..d_rb], &self.hq[mi], g.feed_forward / 32, 1, &dv);
+                    while (r < r1) : (r += 1) {
+                        quant.dotRowQ8BatchAvx2(c2, dn_raw[r * d_rb ..][0..d_rb], &self.hq[mi], g.feed_forward / 32, 1, &dv);
                         self.out[r] += dv[0] * sc;
                     }
                 } else {
                     for (r0..r1) |r| {
-                        quant.dotRowQ8BatchAvx2(me.layout.codec[2], dn_raw[r * d_rb ..][0..d_rb], &self.hq[mi], g.feed_forward / 32, 1, &dv);
+                        quant.dotRowQ8BatchAvx2(c2, dn_raw[r * d_rb ..][0..d_rb], &self.hq[mi], g.feed_forward / 32, 1, &dv);
                         self.out[r] += dv[0] * sc;
                     }
                 }
@@ -327,29 +296,25 @@ pub const Pool = struct {
                 const g_rb: usize = @intCast(pm.layout.codec[0].rowBytes(g.hidden));
                 const u_rb: usize = @intCast(pm.layout.codec[1].rowBytes(g.hidden));
 
-                if (pm.layout.codec[0] == .q4_xe2 and pm.layout.codec[1] == .q4_xe2) {
+                const c0 = pm.layout.codec[0];
+                const c1 = pm.layout.codec[1];
+                const c0_fast = (c0 == .q4_xe2 or c0 == .iq3_s or c0 == .iq3_xxs);
+                const c1_fast = (c1 == .q4_xe2 or c1 == .iq3_s or c1 == .iq3_xxs);
+                if (c0_fast and c1_fast) {
                     var r = r0;
                     while (r + 3 < r1) : (r += 4) {
-                        quant.dot4RowsQ4Xe2BatchAvx2(
-                            gate_raw[r * g_rb ..][0..g_rb],
-                            gate_raw[(r + 1) * g_rb ..][0..g_rb],
-                            gate_raw[(r + 2) * g_rb ..][0..g_rb],
-                            gate_raw[(r + 3) * g_rb ..][0..g_rb],
-                            &local_xq,
-                            nb_h,
-                            nt,
-                            &gv4,
-                        );
-                        quant.dot4RowsQ4Xe2BatchAvx2(
-                            up_raw[r * u_rb ..][0..u_rb],
-                            up_raw[(r + 1) * u_rb ..][0..u_rb],
-                            up_raw[(r + 2) * u_rb ..][0..u_rb],
-                            up_raw[(r + 3) * u_rb ..][0..u_rb],
-                            &local_xq,
-                            nb_h,
-                            nt,
-                            &uv4,
-                        );
+                        switch (c0) {
+                            .q4_xe2 => quant.dot4RowsQ4Xe2BatchAvx2(gate_raw[r * g_rb ..][0..g_rb], gate_raw[(r + 1) * g_rb ..][0..g_rb], gate_raw[(r + 2) * g_rb ..][0..g_rb], gate_raw[(r + 3) * g_rb ..][0..g_rb], &local_xq, nb_h, nt, &gv4),
+                            .iq3_s => quant.dot4RowsIq3sBatchAvx2(gate_raw[r * g_rb ..][0..g_rb], gate_raw[(r + 1) * g_rb ..][0..g_rb], gate_raw[(r + 2) * g_rb ..][0..g_rb], gate_raw[(r + 3) * g_rb ..][0..g_rb], &local_xq, nb_h, nt, &gv4),
+                            .iq3_xxs => quant.dot4RowsIq3xxsBatchAvx2(gate_raw[r * g_rb ..][0..g_rb], gate_raw[(r + 1) * g_rb ..][0..g_rb], gate_raw[(r + 2) * g_rb ..][0..g_rb], gate_raw[(r + 3) * g_rb ..][0..g_rb], &local_xq, nb_h, nt, &gv4),
+                            else => unreachable,
+                        }
+                        switch (c1) {
+                            .q4_xe2 => quant.dot4RowsQ4Xe2BatchAvx2(up_raw[r * u_rb ..][0..u_rb], up_raw[(r + 1) * u_rb ..][0..u_rb], up_raw[(r + 2) * u_rb ..][0..u_rb], up_raw[(r + 3) * u_rb ..][0..u_rb], &local_xq, nb_h, nt, &uv4),
+                            .iq3_s => quant.dot4RowsIq3sBatchAvx2(up_raw[r * u_rb ..][0..u_rb], up_raw[(r + 1) * u_rb ..][0..u_rb], up_raw[(r + 2) * u_rb ..][0..u_rb], up_raw[(r + 3) * u_rb ..][0..u_rb], &local_xq, nb_h, nt, &uv4),
+                            .iq3_xxs => quant.dot4RowsIq3xxsBatchAvx2(up_raw[r * u_rb ..][0..u_rb], up_raw[(r + 1) * u_rb ..][0..u_rb], up_raw[(r + 2) * u_rb ..][0..u_rb], up_raw[(r + 3) * u_rb ..][0..u_rb], &local_xq, nb_h, nt, &uv4),
+                            else => unreachable,
+                        }
                         for (0..nt) |ti| {
                             h_chunk[ti][r + 0] = ops.silu(gv4[0][ti]) * uv4[0][ti];
                             h_chunk[ti][r + 1] = ops.silu(gv4[1][ti]) * uv4[1][ti];
@@ -357,10 +322,15 @@ pub const Pool = struct {
                             h_chunk[ti][r + 3] = ops.silu(gv4[3][ti]) * uv4[3][ti];
                         }
                     }
+                    while (r < r1) : (r += 1) {
+                        quant.dotRowQ8BatchAvx2(c0, gate_raw[r * g_rb ..][0..g_rb], &local_xq, nb_h, nt, &gv);
+                        quant.dotRowQ8BatchAvx2(c1, up_raw[r * u_rb ..][0..u_rb], &local_xq, nb_h, nt, &uv);
+                        for (0..nt) |ti| h_chunk[ti][r] = ops.silu(gv[ti]) * uv[ti];
+                    }
                 } else {
                     for (r0..r1) |r| {
-                        quant.dotRowQ8BatchAvx2(pm.layout.codec[0], gate_raw[r * g_rb ..][0..g_rb], &local_xq, nb_h, nt, &gv);
-                        quant.dotRowQ8BatchAvx2(pm.layout.codec[1], up_raw[r * u_rb ..][0..u_rb], &local_xq, nb_h, nt, &uv);
+                        quant.dotRowQ8BatchAvx2(c0, gate_raw[r * g_rb ..][0..g_rb], &local_xq, nb_h, nt, &gv);
+                        quant.dotRowQ8BatchAvx2(c1, up_raw[r * u_rb ..][0..u_rb], &local_xq, nb_h, nt, &uv);
                         for (0..nt) |ti| h_chunk[ti][r] = ops.silu(gv[ti]) * uv[ti];
                     }
                 }
@@ -387,19 +357,16 @@ pub const Pool = struct {
                 const dn_raw = pm.layout.matrix(pm.slot_bytes, 2);
                 const d_rb: usize = @intCast(pm.layout.codec[2].rowBytes(g.feed_forward));
                 const hq_slice = self.verify_hq[mi][0 .. nt * nb_f];
-                if (pm.layout.codec[2] == .q4_xe2) {
+                const c2 = pm.layout.codec[2];
+                if (c2 == .q4_xe2 or c2 == .iq3_s or c2 == .iq3_xxs) {
                     var r = r0;
                     while (r + 3 < r1) : (r += 4) {
-                        quant.dot4RowsQ4Xe2BatchAvx2(
-                            dn_raw[r * d_rb ..][0..d_rb],
-                            dn_raw[(r + 1) * d_rb ..][0..d_rb],
-                            dn_raw[(r + 2) * d_rb ..][0..d_rb],
-                            dn_raw[(r + 3) * d_rb ..][0..d_rb],
-                            hq_slice,
-                            nb_f,
-                            nt,
-                            &dv4,
-                        );
+                        switch (c2) {
+                            .q4_xe2 => quant.dot4RowsQ4Xe2BatchAvx2(dn_raw[r * d_rb ..][0..d_rb], dn_raw[(r + 1) * d_rb ..][0..d_rb], dn_raw[(r + 2) * d_rb ..][0..d_rb], dn_raw[(r + 3) * d_rb ..][0..d_rb], hq_slice, nb_f, nt, &dv4),
+                            .iq3_s => quant.dot4RowsIq3sBatchAvx2(dn_raw[r * d_rb ..][0..d_rb], dn_raw[(r + 1) * d_rb ..][0..d_rb], dn_raw[(r + 2) * d_rb ..][0..d_rb], dn_raw[(r + 3) * d_rb ..][0..d_rb], hq_slice, nb_f, nt, &dv4),
+                            .iq3_xxs => quant.dot4RowsIq3xxsBatchAvx2(dn_raw[r * d_rb ..][0..d_rb], dn_raw[(r + 1) * d_rb ..][0..d_rb], dn_raw[(r + 2) * d_rb ..][0..d_rb], dn_raw[(r + 3) * d_rb ..][0..d_rb], hq_slice, nb_f, nt, &dv4),
+                            else => unreachable,
+                        }
                         for (0..nt) |ti| {
                             const tok: usize = @intCast(pm.tok_ids[ti]);
                             const w = pm.tok_w[ti];
@@ -410,9 +377,16 @@ pub const Pool = struct {
                             dst_row[r + 3] += dv4[3][ti] * w;
                         }
                     }
+                    while (r < r1) : (r += 1) {
+                        quant.dotRowQ8BatchAvx2(c2, dn_raw[r * d_rb ..][0..d_rb], hq_slice, nb_f, nt, &dv);
+                        for (0..nt) |ti| {
+                            const tok: usize = @intCast(pm.tok_ids[ti]);
+                            self.verify_out[tok * g.hidden + r] += dv[ti] * pm.tok_w[ti];
+                        }
+                    }
                 } else {
                     for (r0..r1) |r| {
-                        quant.dotRowQ8BatchAvx2(pm.layout.codec[2], dn_raw[r * d_rb ..][0..d_rb], hq_slice, nb_f, nt, &dv);
+                        quant.dotRowQ8BatchAvx2(c2, dn_raw[r * d_rb ..][0..d_rb], hq_slice, nb_f, nt, &dv);
                         for (0..nt) |ti| {
                             const tok: usize = @intCast(pm.tok_ids[ti]);
                             self.verify_out[tok * g.hidden + r] += dv[ti] * pm.tok_w[ti];

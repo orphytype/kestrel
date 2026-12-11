@@ -1,4 +1,5 @@
 const std = @import("std");
+const ui = @import("ui.zig");
 const g = @import("geometry.zig");
 const sealkv = @import("sealkv.zig");
 const engine_mod = @import("engine.zig");
@@ -8,6 +9,9 @@ const Allocator = std.mem.Allocator;
 const hidden = g.hidden;
 const residual = g.residual;
 const nstate = g.value * g.state_dim;
+
+const max_pool_tokens: usize = 196608;
+const max_pool_bytes: usize = 3 * 1024 * 1024 * 1024; // 3 GiB RAM budget for multi-slot KV pool
 
 pub fn rememberAssistantTurn(self: *Engine, tool_id: []const u8, output_ids: []const u32, had_thinking: bool) void {
     if (tool_id.len == 0 or output_ids.len == 0) return;
@@ -89,6 +93,7 @@ pub const CancelFn = struct {
 pub const CtxSlot = struct {
     state: ?SideState = null,
     last_used: u64 = 0,
+    pinned_prefix: bool = false,
 };
 
 pub const SideState = struct {
@@ -119,6 +124,10 @@ pub const SideState = struct {
         return st.sink_k.len + st.sink_v.len + st.ring_k.len + st.ring_v.len +
             st.k_codes.len + st.v_codes.len + st.k_scales.len + st.v_scales.len +
             st.k_mean_u.len + st.v_mean_u.len + st.k_mean_s.len + st.v_mean_s.len;
+    }
+
+    pub fn totalBytes(st: SideState) usize {
+        return st.gdn_state.len + st.dev_history.len + st.ple_history_dev.len + st.totalKvBytes();
     }
 
     pub fn deinit(st: SideState, alloc: Allocator) void {
@@ -292,14 +301,141 @@ pub fn restoreSideState(self: *Engine, st: SideState) !void {
     self.usm_ready = false;
 }
 
-pub fn saveCurrentToPool(self: *Engine) void {
-    const max_pool_tokens: usize = 98304;
+fn evictPoolOverBudget(self: *Engine, keep_idx: ?usize) void {
+    while (true) {
+        var total: usize = 0;
+        for (&self.ctx_pool) |*slot| {
+            if (slot.state) |st| total += st.totalBytes();
+        }
+        if (total <= max_pool_bytes) return;
+        // Prefer evicting oldest non-pinned slot first; only evict pinned if no non-pinned exists.
+        var victim: ?usize = null;
+        var oldest_ts: u64 = std.math.maxInt(u64);
+        for (&self.ctx_pool, 0..) |*slot, idx| {
+            if (keep_idx != null and idx == keep_idx.?) continue;
+            if (slot.state != null and !slot.pinned_prefix and slot.last_used < oldest_ts) {
+                oldest_ts = slot.last_used;
+                victim = idx;
+            }
+        }
+        if (victim == null) {
+            for (&self.ctx_pool, 0..) |*slot, idx| {
+                if (keep_idx != null and idx == keep_idx.?) continue;
+                if (slot.state != null and slot.last_used < oldest_ts) {
+                    oldest_ts = slot.last_used;
+                    victim = idx;
+                }
+            }
+        }
+        const v_idx = victim orelse return;
+        if (self.ctx_pool[v_idx].state) |old_st| {
+            old_st.deinit(self.alloc);
+            self.ctx_pool[v_idx] = .{};
+        }
+    }
+}
+
+fn pickPoolSlot(self: *Engine, prefer_non_pinned: bool) usize {
+    for (&self.ctx_pool, 0..) |*slot, idx| {
+        if (slot.state == null) return idx;
+    }
+    var target: ?usize = null;
+    var oldest_ts: u64 = std.math.maxInt(u64);
+    if (prefer_non_pinned) {
+        for (&self.ctx_pool, 0..) |*slot, idx| {
+            if (!slot.pinned_prefix and slot.last_used < oldest_ts) {
+                oldest_ts = slot.last_used;
+                target = idx;
+            }
+        }
+        if (target) |t| return t;
+    }
+    var best: usize = 0;
+    oldest_ts = std.math.maxInt(u64);
+    for (&self.ctx_pool, 0..) |*slot, idx| {
+        if (slot.last_used < oldest_ts) {
+            oldest_ts = slot.last_used;
+            best = idx;
+        }
+    }
+    return best;
+}
+
+pub fn hasPinnedPrefix(self: *const Engine, prefix: []const u32) bool {
+    if (prefix.len < 256) return true;
+    const vis_h = self.visionPrefixHash(self.countImagePads(prefix));
+    for (&self.ctx_pool) |*slot| {
+        if (slot.state) |st| {
+            if (slot.pinned_prefix and st.tokens.len == prefix.len and st.last_vision_hash == vis_h and
+                std.mem.eql(u32, st.tokens, prefix))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+pub fn savePinnedPrefixToPool(self: *Engine) void {
     const n_tok = self.tokens.items.len;
     if (n_tok < 256 or n_tok > max_pool_tokens or n_tok > self.qsa_rows) return;
+    const vis_h = self.visionPrefixHash(self.countImagePads(self.tokens.items));
+
+    // If an identical slot already exists, promote it to pinned_prefix without re-copying.
+    for (&self.ctx_pool) |*slot| {
+        if (slot.state) |st| {
+            if (st.tokens.len == n_tok and st.last_vision_hash == vis_h and
+                std.mem.eql(u32, st.tokens, self.tokens.items))
+            {
+                self.ctx_pool_clock +%= 1;
+                slot.pinned_prefix = true;
+                slot.last_used = self.ctx_pool_clock;
+                return;
+            }
+        }
+    }
+
+    const target = pickPoolSlot(self, true);
+    if (self.ctx_pool[target].state) |old_st| {
+        old_st.deinit(self.alloc);
+        self.ctx_pool[target] = .{};
+    }
+    const prev_vh = self.last_vision_hash;
+    self.last_vision_hash = vis_h;
+    const st = self.saveSideState(self.alloc, n_tok) catch |err| {
+        self.last_vision_hash = prev_vh;
+        ui.printWarn("ctx-pool skip prefix pin ({d} tok): {s}", .{ n_tok, @errorName(err) });
+        return;
+    };
+    self.last_vision_hash = prev_vh;
+    self.ctx_pool_clock +%= 1;
+    self.ctx_pool[target] = .{ .state = st, .last_used = self.ctx_pool_clock, .pinned_prefix = true };
+    evictPoolOverBudget(self, target);
+    const mib = @as(f64, @floatFromInt(st.totalBytes())) / (1024.0 * 1024.0);
+    ui.printPoolEvent(.pinned, target, n_tok, mib);
+}
+
+pub fn saveCurrentToPool(self: *Engine) void {
+    const n_tok = self.tokens.items.len;
+    if (n_tok < 256 or n_tok > max_pool_tokens or n_tok > self.qsa_rows) return;
+
+    // Never duplicate an already-pinned exact prefix snapshot.
+    for (&self.ctx_pool) |*slot| {
+        if (slot.state) |st| {
+            if (slot.pinned_prefix and st.tokens.len == n_tok and st.last_vision_hash == self.last_vision_hash and
+                std.mem.eql(u32, st.tokens, self.tokens.items))
+            {
+                self.ctx_pool_clock +%= 1;
+                slot.last_used = self.ctx_pool_clock;
+                return;
+            }
+        }
+    }
 
     var target: usize = 0;
     var found_same = false;
     for (&self.ctx_pool, 0..) |*slot, idx| {
+        if (slot.pinned_prefix) continue;
         if (slot.state) |st| {
             if (st.last_vision_hash == self.last_vision_hash and st.tokens.len <= n_tok and
                 std.mem.eql(u32, self.tokens.items[0..st.tokens.len], st.tokens))
@@ -311,38 +447,30 @@ pub fn saveCurrentToPool(self: *Engine) void {
         }
     }
     if (!found_same) {
-        var found_empty = false;
-        for (&self.ctx_pool, 0..) |*slot, idx| {
-            if (slot.state == null) {
-                target = idx;
-                found_empty = true;
-                break;
-            }
-        }
-        if (!found_empty) {
-            var oldest_ts: u64 = std.math.maxInt(u64);
-            for (&self.ctx_pool, 0..) |*slot, idx| {
-                if (slot.last_used < oldest_ts) {
-                    oldest_ts = slot.last_used;
-                    target = idx;
-                }
-            }
-        }
+        target = pickPoolSlot(self, true);
     }
 
     if (self.ctx_pool[target].state) |old_st| {
         old_st.deinit(self.alloc);
-        self.ctx_pool[target].state = null;
-        self.ctx_pool[target].last_used = 0;
+        self.ctx_pool[target] = .{};
     }
     const st = self.saveSideState(self.alloc, n_tok) catch |err| {
-        std.debug.print("[ctx-pool] skip save ({d} tok): {s}\n", .{ n_tok, @errorName(err) });
+        ui.printWarn("ctx-pool skip save ({d} tok): {s}", .{ n_tok, @errorName(err) });
         return;
     };
     self.ctx_pool_clock +%= 1;
-    self.ctx_pool[target] = .{ .state = st, .last_used = self.ctx_pool_clock };
-    const mib = @as(f64, @floatFromInt(st.gdn_state.len + st.totalKvBytes())) / (1024.0 * 1024.0);
-    std.debug.print("[ctx-pool] saved slot {d} ({d} tok, {d:.1} MiB)\n", .{ target, n_tok, mib });
+    self.ctx_pool[target] = .{ .state = st, .last_used = self.ctx_pool_clock, .pinned_prefix = false };
+    evictPoolOverBudget(self, target);
+    const mib = @as(f64, @floatFromInt(st.totalBytes())) / (1024.0 * 1024.0);
+    ui.printPoolEvent(.saved, target, n_tok, mib);
+}
+
+pub fn poolUsedCount(self: *const Engine) usize {
+    var n: usize = 0;
+    for (&self.ctx_pool) |*slot| {
+        if (slot.state != null) n += 1;
+    }
+    return n;
 }
 
 pub fn isCancelled(self: *const Engine) bool {
@@ -384,14 +512,24 @@ pub fn tryRestoreFromPool(self: *Engine, prompt: []const u32) !?usize {
         }
     }
     const idx = best_idx orelse return null;
+    if (self.ctx_pool[idx].pinned_prefix) {
+        // Keep pinned system+tools prefix resident in the pool for future subagents/branches!
+        self.ctx_pool_clock +%= 1;
+        self.ctx_pool[idx].last_used = self.ctx_pool_clock;
+        self.saveCurrentToPool();
+        const chosen = self.ctx_pool[idx].state.?;
+        try self.restoreSideState(chosen);
+        self.ckpt_valid = false;
+        ui.printPoolEvent(.restored_pin, idx, chosen.tokens.len, 0);
+        return chosen.tokens.len;
+    }
     const chosen = self.ctx_pool[idx].state.?;
-    self.ctx_pool[idx].state = null;
-    self.ctx_pool[idx].last_used = 0;
+    self.ctx_pool[idx] = .{};
     defer chosen.deinit(self.alloc);
 
     self.saveCurrentToPool();
     try self.restoreSideState(chosen);
     self.ckpt_valid = false;
-    std.debug.print("[ctx-pool] restored slot {d} ({d} tok)\n", .{ idx, chosen.tokens.len });
+    ui.printPoolEvent(.restored, idx, chosen.tokens.len, 0);
     return chosen.tokens.len;
 }

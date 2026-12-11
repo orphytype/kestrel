@@ -286,6 +286,66 @@ SG16 kernel void router_top8_sg16(global const float* logits, global const float
     }
 }
 
+// Fused speculative-verify top-8 router + ActQ8_32 Host-USM copy + system-scope atomic mailbox release:
+// Replaces 4 Level Zero commands + WDDM copySync per layer with 1 single 1-WG kernel & 1-2us spin wakeup!
+// Grid: 1 WG, local = m * 16 (m <= 16).
+SG16 kernel void router_top8_verify_mb_sg16(
+    global const float* logits,
+    global const float* shared,
+    global const uint* act_xq,
+    global uchar* host_mb,
+    global uint* host_act,
+    uint xq_u32_cnt,
+    uint expected_seq)
+{
+    const int ti = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const uint lid = (uint)get_local_id(0);
+    const uint lsz = (uint)get_local_size(0);
+
+    global const float* row = logits + (ulong)ti * 256;
+    float vals[16];
+    int idx[16];
+    for (int i = 0; i < 16; ++i) {
+        const int id = lane * 16 + i;
+        vals[i] = row[id];
+        idx[i] = id;
+    }
+    int top_id[8];
+    float top_v[8];
+    for (int k = 0; k < 8; ++k) {
+        float best_v = -INFINITY;
+        int best_i = 256;
+        int best_slot = -1;
+        for (int i = 0; i < 16; ++i) {
+            if (vals[i] > best_v) { best_v = vals[i]; best_i = idx[i]; best_slot = i; }
+        }
+        const float gmax = sub_group_reduce_max(best_v);
+        const int winner_id = sub_group_reduce_min((best_v == gmax) ? best_i : 256);
+        if (best_i == winner_id && best_slot >= 0) vals[best_slot] = -INFINITY;
+        top_id[k] = winner_id;
+        top_v[k] = gmax;
+    }
+    if (lane == 0) {
+        const float mx = top_v[0];
+        float total = 0.0f;
+        for (int k = 0; k < 8; ++k) { top_v[k] = exp(top_v[k] - mx); total += top_v[k]; }
+        const float inv = 1.0f / total;
+        global int* o_id = ((global int*)host_mb) + (ulong)ti * 9;
+        global float* o_w = ((global float*)(host_mb + 512)) + (ulong)ti * 9;
+        for (int k = 0; k < 8; ++k) { o_id[k] = top_id[k]; o_w[k] = top_v[k] * inv; }
+        o_id[8] = 256;
+        o_w[8] = 1.0f / (1.0f + exp(-shared[ti]));
+    }
+    for (uint i = lid; i < xq_u32_cnt; i += lsz) {
+        host_act[i] = act_xq[i];
+    }
+    barrier(CLK_GLOBAL_MEM_FENCE);
+    if (lid == 0) {
+        atomic_store_explicit((volatile global atomic_uint*)(host_mb + 2752), expected_seq, memory_order_release, memory_scope_all_svm_devices);
+    }
+}
+
 SG16 kernel void moe_gu_idx_dp4a(global const Expert* table, global const int* sel_ids,
                                 global const ActQ8_32* xq, global const uchar* grid, global float* hidden) {
     const uint j = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
@@ -1135,4 +1195,45 @@ SG16 kernel void qsa_prep_append_sg16(
             vdst[blk * 18 + 2 + lane] = (vq0 & 0x0Fu) | ((vq1 & 0x0Fu) << 4);
         }
     }
+}
+
+// Full-width RMSNorm for Qwen4 MTP (enorm over hidden=2048, hnorm over full residual=8192 per llama.cpp #33778).
+// Grid: 1 WG, local = 256 (16 subgroups of 16).
+SG16 kernel void mtp_rms_norm_sg16(
+    global const float* x,
+    global const float* w,
+    global float* out,
+    int n)
+{
+    __local float sg_ss[16];
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4;
+    const int lane = lid & 15;
+    float ss = 0.0f;
+    for (int i = lid; i < n; i += 256) {
+        const float v = x[i];
+        ss += v * v;
+    }
+    ss = sub_group_reduce_add(ss);
+    if (lane == 0) sg_ss[sg] = ss;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float total = (lane < 16) ? sg_ss[lane] : 0.0f;
+    total = sub_group_reduce_add(total);
+    const float inv = rsqrt(total / (float)n + 1e-6f);
+    for (int i = lid; i < n; i += 256) {
+        out[i] = x[i] * inv * w[i];
+    }
+}
+
+// Broadcast-add e_proj[0..hidden] into each HC stream of dst[streams * hidden].
+kernel void mtp_add_broadcast_f32(
+    global float* dst,
+    global const float* src,
+    int hidden,
+    int streams)
+{
+    const int i = (int)get_global_id(0);
+    const int total = hidden * streams;
+    if (i >= total) return;
+    dst[i] += src[i % hidden];
 }
